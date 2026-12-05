@@ -3,11 +3,61 @@
  * 文件本体通过 Git Database API 提交：blobs（支持大文件，单 blob 上限 100MB）
  * → tree → commit → 更新分支引用。每次 commit 即一个不可变版本，历史由 Git 永久保存。
  * 当前版本固定路径覆盖更新；历史版本写入 history 目录只增不改。
+ *
+ * 凭据说明：GitHub 令牌只保存在使用者本机浏览器，由页面右上角「连接」面板填写，
+ * 因此所有错误提示统一引导到「连接」面板，而非已移除的「设置」页。
  */
 (function (global) {
   'use strict';
   const PVM = global.PVM || (global.PVM = {});
   const API = 'https://api.github.com';
+
+  /** 网络层失败（fetch 抛错）时的统一提示。 */
+  const NETWORK_ERROR_MESSAGE = '无法连接 GitHub：网络异常，或请求被浏览器 / 插件拦截（离线、跨域、代理均可能）。';
+  const SCOPE_HINT = 'fine-grained 令牌需对该仓库勾选 Contents: Read and write；classic 令牌需 repo 权限。';
+  const RATE_HINT = '未认证请求每小时仅 60 次，认证后为 5000 次；可稍等约一小时，或确认令牌已生效。';
+
+  /**
+   * 把 GitHub API 的失败响应翻译成可操作的中文提示。
+   * 纯函数，不发起任何请求，便于离线单元测试。
+   * @param {number} status  HTTP 状态码（0 表示网络层失败）
+   * @param {string} bodyMsg GitHub 返回的原始 message
+   * @param {object} headers 关注的首部（x-ratelimit-remaining / retry-after），键名小写
+   * @returns {{status:number, message:string, hint:string}}
+   */
+  function describeGithubError(status, bodyMsg, headers) {
+    const h = headers || {};
+    const raw = bodyMsg || `HTTP ${status}`;
+    const remaining = h['x-ratelimit-remaining'];
+    if (status === 0) {
+      return { status, message: NETWORK_ERROR_MESSAGE, hint: '' };
+    }
+    if (status === 401) {
+      return { status, message: 'GitHub 令牌无效或已过期（401）。请点右上角「连接」重新填写令牌。', hint: SCOPE_HINT };
+    }
+    if (status === 403) {
+      if (String(remaining) === '0' || /rate limit|abuse|secondary/i.test(raw)) {
+        return { status, message: '已触发 GitHub API 速率限制（403），请稍后再试。', hint: RATE_HINT };
+      }
+      return { status, message: 'GitHub 拒绝访问（403）：令牌权限不足，或对仓库所有者 / 名称没有访问权。', hint: SCOPE_HINT };
+    }
+    if (status === 404) {
+      return { status, message: '未找到仓库（404）：请核对「连接」面板里的仓库所有者与仓库名，或令牌无权访问私有仓库。', hint: '仓库名区分大小写；私有仓库须在令牌授权范围内。' };
+    }
+    if (status === 409) {
+      return { status, message: '仓库分支在提交期间被别处更新（409）：为避免覆盖他人提交已中止，请刷新后重试。', hint: '' };
+    }
+    if (status === 422) {
+      return { status, message: `GitHub 拒绝了本次请求（422）：${raw}`, hint: '常见于提交内容为空、文件路径非法、分支名非法或文件超过 100MB。' };
+    }
+    if (status === 429) {
+      return { status, message: '请求过于频繁（429），请稍后再试。', hint: RATE_HINT };
+    }
+    if (status >= 500) {
+      return { status, message: `GitHub 服务暂时不可用（${status}），请稍后重试。`, hint: raw };
+    }
+    return { status, message: `GitHub 接口错误：${raw}`, hint: '' };
+  }
 
   class GithubStore {
     constructor(cfg) {
@@ -28,11 +78,19 @@
     }
 
     async _request(method, url, body) {
-      const res = await fetch(url, {
-        method,
-        headers: this._headers(),
-        body: body === undefined ? undefined : JSON.stringify(body)
-      });
+      let res;
+      try {
+        res = await fetch(url, {
+          method,
+          headers: this._headers(),
+          body: body === undefined ? undefined : JSON.stringify(body)
+        });
+      } catch (e) {
+        const err = new Error(NETWORK_ERROR_MESSAGE);
+        err.status = 0;
+        err.cause = e;
+        throw err;
+      }
       if (res.status === 204) return null;
       let json = null;
       const text = await res.text();
@@ -40,19 +98,15 @@
         try { json = JSON.parse(text); } catch (e) { json = { message: text }; }
       }
       if (!res.ok) {
-        const msg = (json && json.message) || `HTTP ${res.status}`;
-        const err = new Error(`GitHub 接口错误：${msg}`);
+        const raw = (json && json.message) || `HTTP ${res.status}`;
+        const info = describeGithubError(res.status, raw, {
+          'x-ratelimit-remaining': res.headers.get('x-ratelimit-remaining'),
+          'retry-after': res.headers.get('retry-after')
+        });
+        const err = new Error(info.message);
         err.status = res.status;
+        err.hint = info.hint;
         err.body = json;
-        if (res.status === 401) err.message = 'GitHub 令牌无效或已过期（401），请检查“设置”中的 Token。';
-        if (res.status === 403) {
-          if (res.headers.get('x-ratelimit-remaining') === '0') {
-            err.message = '已触发 GitHub API 每小时速率限制，请稍后再试。';
-          } else {
-            err.message = 'GitHub 拒绝访问（403）：请确认令牌拥有该仓库的 Contents 读写权限，且仓库所有者/名称填写正确。';
-          }
-        }
-        if (res.status === 404) err.message = `未找到仓库 ${this.cfg.owner}/${this.cfg.repo}（404），或令牌无权访问私有仓库。`;
         throw err;
       }
       return json;
@@ -108,19 +162,11 @@
     /** 分支已存在则快进更新；空仓库（unborn）则创建分支引用。 */
     async pointBranch(commitSha, existed) {
       if (existed) {
-        try {
-          await this._request('PATCH', `${this.base}/git/refs/heads/${encodeURIComponent(this.cfg.branch)}`, {
-            sha: commitSha,
-            force: false
-          });
-        } catch (e) {
-          if (e.status === 409) {
-            const conflict = new Error('仓库分支在此期间被更新（409），为避免覆盖他人提交已中止，请刷新后重试。');
-            conflict.status = 409;
-            throw conflict;
-          }
-          throw e;
-        }
+        // 非快进（409）由 _request 统一翻译为可读提示，这里不再重复包装。
+        await this._request('PATCH', `${this.base}/git/refs/heads/${encodeURIComponent(this.cfg.branch)}`, {
+          sha: commitSha,
+          force: false
+        });
       } else {
         await this._request('POST', `${this.base}/git/refs`, {
           ref: `refs/heads/${this.cfg.branch}`,
@@ -172,8 +218,24 @@
       const q = `per_page=${perPage}${path ? `&path=${encodeURIComponent(path)}` : ''}`;
       return this._request('GET', `${this.base}/commits?${q}`);
     }
+
+    /**
+     * 读取仓库信息（GET /repos/{owner}/{repo}），供「连接」面板的连接检测使用：
+     * 能取到即说明仓库存在、且令牌对该仓库有访问权。
+     */
+    async getRepo() {
+      const r = await this._request('GET', this.base);
+      return {
+        fullName: r.full_name || `${this.cfg.owner}/${this.cfg.repo}`,
+        defaultBranch: r.default_branch || null,
+        isPrivate: Boolean(r.private),
+        canPush: Boolean(r.permissions && r.permissions.push)
+      };
+    }
   }
 
   PVM.GithubStore = GithubStore;
-  if (typeof module !== 'undefined' && module.exports) module.exports = { GithubStore };
+  PVM.describeGithubError = describeGithubError;
+  PVM.NETWORK_ERROR_MESSAGE = NETWORK_ERROR_MESSAGE;
+  if (typeof module !== 'undefined' && module.exports) module.exports = { GithubStore, describeGithubError };
 })(typeof window !== 'undefined' ? window : globalThis);

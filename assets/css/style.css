@@ -203,7 +203,7 @@ h1, h2, h3 { margin: 0; font-weight: 700; }
 .chk-bad { color: var(--red-dark); }
 .chk-bad .dot { background: var(--red); }
 
-/* ---------------- 材料袋封面 / 设置 ---------------- */
+/* ---------------- 材料袋封面 / 表单 ---------------- */
 .cover-cols { grid-template-columns: minmax(300px, 420px) 1fr; align-items: start; }
 .dlg-actions { display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; }
 
@@ -262,6 +262,22 @@ h1, h2, h3 { margin: 0; font-weight: 700; }
 .extra-empty { grid-column: 1 / -1; background: var(--paper-soft); border: 1px dashed var(--line); border-radius: var(--radius); text-align: center; padding: 30px 16px; }
 .todo-extra { margin-top: 12px; font-size: 13.5px; }
 
+
+/* ---------------- 连接面板：连接检测 ---------------- */
+.probe-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px; }
+.probe-tip { font-size: 12.5px; color: var(--ink-soft); flex: 1 1 200px; line-height: 1.55; }
+.probe-result { margin-top: 12px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.probe-result.hidden { display: none; }
+.probe-item { display: flex; align-items: baseline; gap: 9px; padding: 9px 12px; font-size: 13px; background: #fff; }
+.probe-item + .probe-item { border-top: 1px solid var(--line); }
+.probe-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ink-soft); flex: none; align-self: center; }
+.probe-ok .probe-dot { background: var(--green); }
+.probe-err .probe-dot { background: var(--red); }
+.probe-run .probe-dot { background: var(--blue); }
+.probe-label { flex: none; min-width: 54px; font-weight: 700; color: var(--ink); }
+.probe-ok .probe-label { color: var(--green); }
+.probe-err .probe-label { color: var(--red-dark); }
+.probe-detail { color: var(--ink-soft); overflow-wrap: anywhere; }
 
 /* ---------------- 响应式 ---------------- */
 @media (max-width: 960px) {

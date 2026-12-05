@@ -36,7 +36,7 @@ const context = vm.createContext(Object.assign(window, {
 }));
 
 const jsDir = path.join(__dirname, '..', 'assets', 'js');
-for (const f of ['config.js', 'hash.js', 'supabase.js']) {
+for (const f of ['config.js', 'hash.js', 'supabase.js', 'github.js']) {
   vm.runInContext(fs.readFileSync(path.join(jsDir, f), 'utf8'), context, { filename: f });
 }
 const { PVM } = window;
@@ -379,4 +379,76 @@ test('仓库内的 runtime-config.js 始终保持空壳（不含凭据）', () =
   assert.equal(text.includes('generated'), false);
   assert.equal(text.includes('github_pat_'), false);
   assert.equal(text.includes('window.PVM_RUNTIME_CONFIG = window.PVM_RUNTIME_CONFIG || {};'), true);
+});
+
+test('GitHub 错误映射：401 指向「连接」面板，且不再引用已删除的「设置」页', () => {
+  const describe = PVM.describeGithubError;
+  assert.equal(typeof describe, 'function');
+  const e401 = describe(401, 'Bad credentials', {});
+  assert.equal(e401.status, 401);
+  assert.match(e401.message, /401/);
+  assert.match(e401.message, /连接/);
+  assert.equal(e401.message.includes('设置'), false);
+});
+
+test('GitHub 错误映射：403 区分速率限制与权限不足', () => {
+  const describe = PVM.describeGithubError;
+  const rate = describe(403, 'API rate limit exceeded for 1.2.3.4', { 'x-ratelimit-remaining': '0' });
+  assert.match(rate.message, /速率限制/);
+  const perm = describe(403, 'Resource not accessible by personal access token', { 'x-ratelimit-remaining': '4999' });
+  assert.match(perm.message, /403/);
+  assert.equal(/速率限制/.test(perm.message), false);
+});
+
+test('GitHub 错误映射：404 / 409 / 422 / 429 / 5xx / 未知码 / 网络错误', () => {
+  const describe = PVM.describeGithubError;
+  assert.match(describe(404, 'Not Found', {}).message, /404/);
+  assert.match(describe(409, 'Update is not a fast forward', {}).message, /409/);
+  const e422 = describe(422, 'Invalid request', {});
+  assert.match(e422.message, /422/);
+  assert.match(e422.message, /Invalid request/);
+  assert.match(describe(429, 'Too Many Requests', {}).message, /429/);
+  assert.match(describe(503, 'Server Error', {}).message, /503/);
+  assert.match(describe(418, 'teapot', {}).message, /teapot/);
+  assert.equal(describe(0, '', {}).message, PVM.NETWORK_ERROR_MESSAGE);
+  assert.match(PVM.NETWORK_ERROR_MESSAGE, /无法连接 GitHub/);
+});
+
+test('连接检测：GitHub 仓库信息读取（GET /repos/{owner}/{repo}）解析仓库全名与写权限', async () => {
+  const calls = [];
+  window.fetch = async (url, opts) => {
+    calls.push({ url: String(url), method: (opts && opts.method) || 'GET' });
+    return {
+      ok: true, status: 200,
+      headers: { get: () => null },
+      text: async () => JSON.stringify({ full_name: 'me/data', private: true, default_branch: 'main', permissions: { push: true } })
+    };
+  };
+  try {
+    const store = new PVM.GithubStore({ owner: 'me', repo: 'data', branch: 'main', githubToken: 't' });
+    const r = await store.getRepo();
+    assert.equal(r.fullName, 'me/data');
+    assert.equal(r.isPrivate, true);
+    assert.equal(r.defaultBranch, 'main');
+    assert.equal(r.canPush, true);
+    assert.match(calls[0].url, /api\.github\.com\/repos\/me\/data$/);
+    assert.equal(calls[0].method, 'GET');
+  } finally { delete window.fetch; }
+});
+
+test('连接检测：仓库不可访问时抛出带状态码与「连接」指引的错误，供检测按钮逐行展示', async () => {
+  window.fetch = async () => ({
+    ok: false, status: 404,
+    headers: { get: () => null },
+    text: async () => JSON.stringify({ message: 'Not Found' })
+  });
+  try {
+    const store = new PVM.GithubStore({ owner: 'me', repo: 'nope', branch: 'main', githubToken: 't' });
+    await assert.rejects(() => store.getRepo(), err => {
+      assert.equal(err.status, 404);
+      assert.match(err.message, /404/);
+      assert.match(err.message, /连接/);
+      return true;
+    });
+  } finally { delete window.fetch; }
 });

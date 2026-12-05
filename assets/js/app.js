@@ -208,6 +208,132 @@
     return `当前来源：${bits.join(' · ')}。保存后立即生效；凭据只写入本机 localStorage，不会随页面发布。`;
   }
 
+  /** 读取「连接」面板当前表单值：留空字段回退到已保存 / 生效配置（检测不写入本机）。 */
+  function readConnectForm() {
+    const cur = state.cfg || getConfig();
+    const val = sel => { const n = $(sel); return n ? String(n.value).trim() : ''; };
+    return Object.assign({}, cur, {
+      owner: val('#cn-owner') || cur.owner,
+      repo: val('#cn-repo') || cur.repo,
+      branch: val('#cn-branch') || cur.branch,
+      supabaseUrl: val('#cn-supa-url') || cur.supabaseUrl,
+      githubToken: val('#cn-token') || cur.githubToken || '',
+      supabaseKey: val('#cn-supa-key') || cur.supabaseKey || ''
+    });
+  }
+
+  /** 逐行渲染检测结果（项 / 结论）。 */
+  function showProbe(rows) {
+    const box = $('#cn-probe');
+    if (!box) return;
+    box.classList.remove('hidden');
+    box.innerHTML = rows.map(r => `
+      <div class="probe-item probe-${r.ok ? 'ok' : 'err'}">
+        <span class="probe-dot"></span>
+        <span class="probe-label">${escapeHtml(r.label)}</span>
+        <span class="probe-detail">${escapeHtml(r.detail || '')}</span>
+      </div>`).join('');
+  }
+
+  /** 检测期间给出「检测中」行并锁住两个检测按钮，避免重复点击。 */
+  function probeBusy(on, text) {
+    ['#cn-test-gh', '#cn-test-sp'].forEach(sel => { const b = $(sel); if (b) b.disabled = on; });
+    const box = $('#cn-probe');
+    if (box && on) {
+      box.classList.remove('hidden');
+      box.innerHTML = `<div class="probe-item probe-run"><span class="probe-dot"></span>`
+        + `<span class="probe-label">检测中</span><span class="probe-detail">${escapeHtml(text || '正在检测…')}</span></div>`;
+    }
+  }
+
+  /** 检测 GitHub 连接：验令牌（GET /user）→ 验仓库可访问（GET /repos/…）→ 探分支是否已建立。 */
+  async function probeGithubConnection() {
+    const cfg = readConnectForm();
+    if (!cfg.githubToken) {
+      showProbe([{ ok: false, label: '令牌', detail: '尚未填写访问令牌：请在上方填入 GitHub 令牌（只保存在本机浏览器）。' }]);
+      return false;
+    }
+    if (!cfg.owner || !cfg.repo) {
+      showProbe([{ ok: false, label: '仓库', detail: '请先填写数据仓库所有者与仓库名。' }]);
+      return false;
+    }
+    probeBusy(true, '正在校验 GitHub 令牌与仓库…');
+    const rows = [];
+    try {
+      const store = new GithubStore(cfg);
+      const u = await store.verify();
+      rows.push({ ok: true, label: '令牌', detail: `有效，账号 ${u.login}` });
+      try {
+        const r = await store.getRepo();
+        rows.push({ ok: true, label: '仓库', detail: `${r.fullName}（${r.isPrivate ? '私有' : '公开'}，默认分支 ${r.defaultBranch || '未知'}${r.canPush ? '，有写权限' : '，无写权限'}）` });
+        try {
+          const head = await store.getBranchHead();
+          rows.push(head
+            ? { ok: true, label: '分支', detail: `分支 ${cfg.branch} 可用（最新提交 ${String(head).slice(0, 7)}）` }
+            : { ok: true, label: '分支', detail: `分支 ${cfg.branch} 尚未创建，首次上传材料后自动建立` });
+        } catch (e) {
+          rows.push({ ok: false, label: '分支', detail: e.message + (e.hint ? `（${e.hint}）` : '') });
+        }
+      } catch (e) {
+        rows.push({ ok: false, label: '仓库', detail: e.message + (e.hint ? `（${e.hint}）` : '') });
+      }
+    } catch (e) {
+      rows.push({ ok: false, label: '令牌', detail: e.message + (e.hint ? `（${e.hint}）` : '') });
+    } finally {
+      probeBusy(false);
+    }
+    showProbe(rows);
+    const okAll = rows.every(r => r.ok);
+    toast(okAll ? 'GitHub 连接检测通过' : 'GitHub 连接检测未通过，按提示处理后重试', okAll ? 'ok' : 'error');
+    return okAll;
+  }
+
+  /** 检测 Supabase 连接：验密钥类型 → 读数据表 → 探存储桶。 */
+  async function probeSupaConnection() {
+    const cfg = readConnectForm();
+    const info = detectKeyFormat(cfg.supabaseKey);
+    if (!cfg.supabaseUrl || !cfg.supabaseKey) {
+      showProbe([{ ok: false, label: 'Supabase', detail: '尚未填写：Supabase 为选填项，需要云端元数据与文件备份时，填入项目 URL 与 Publishable key（或旧版 anon key）。' }]);
+      return false;
+    }
+    if (!isBrowserSafeKey(cfg.supabaseKey)) {
+      showProbe([{ ok: false, label: '密钥', detail: `不可用于浏览器端：${info.label}。${info.tip}` }]);
+      toast('该密钥不可用于浏览器端，未发起检测', 'error');
+      return false;
+    }
+    probeBusy(true, '正在校验 Supabase 项目、数据表与存储桶…');
+    let rows;
+    try {
+      const r = await new SupaStore(cfg).test();
+      rows = [
+        { ok: true, label: '密钥', detail: `${info.label}（以 ${info.role || 'anon'} 角色访问）` },
+        { ok: true, label: '数据表', detail: '读取成功（pvm_materials）' },
+        { ok: r.bucket === 'ok', label: '存储桶', detail: r.bucket === 'ok' ? `正常（${cfg.storageBucket}）` : String(r.bucket) }
+      ];
+    } catch (e) {
+      rows = [{ ok: false, label: '连接', detail: e.message }];
+    } finally {
+      probeBusy(false);
+    }
+    showProbe(rows);
+    const okAll = rows.every(r => r.ok);
+    toast(okAll ? 'Supabase 连接检测通过' : 'Supabase 连接检测未通过，按提示处理后重试', okAll ? 'ok' : 'error');
+    return okAll;
+  }
+
+  /** 主动校验 GitHub 令牌（GET /user）：让「连接」面板保存后立刻给出成败反馈。 */
+  async function verifyGithubToken() {
+    if (!state.gh) return false;
+    try {
+      const u = await state.gh.verify();
+      toast(`GitHub 已连接：${u.login}`, 'ok');
+      return true;
+    } catch (e) {
+      toast(e.message, 'error');
+      return false;
+    }
+  }
+
   function openConnectDialog() {
     const cfg = state.cfg;
     const local = getLocalConfig();
@@ -236,6 +362,12 @@
           <input type="password" id="cn-supa-key" autocomplete="off" spellcheck="false"
             placeholder="${local.supabaseKey ? '已保存，留空则保持不变' : 'sb_publishable_… 或旧版 eyJ…'}"></label>
         <p class="dlg-hint" id="cn-status">${connectStatusText(injected)}</p>
+        <div class="probe-actions">
+          <button type="button" class="btn btn-mini" id="cn-test-gh">检测 GitHub 连接</button>
+          <button type="button" class="btn btn-mini" id="cn-test-sp">检测 Supabase 连接</button>
+          <span class="probe-tip">检测按上方当前填写值尝试，不写入本机；通过后再点「保存并连接」生效。</span>
+        </div>
+        <div class="probe-result hidden" id="cn-probe"></div>
         <div class="dlg-actions">
           <button type="button" class="btn btn-danger-ghost" id="cn-clear">清除本机凭据</button>
           <button type="button" class="btn" id="cn-cancel">取消</button>
@@ -243,6 +375,8 @@
         </div>
       </form>`;
     dlg.showModal();
+    $('#cn-test-gh').onclick = () => { probeGithubConnection(); };
+    $('#cn-test-sp').onclick = () => { probeSupaConnection(); };
     $('#cn-cancel').onclick = () => dlg.close();
     $('#cn-clear').onclick = async () => {
       dlg.close();
@@ -277,7 +411,9 @@
       toast('连接信息已保存到本机', 'ok');
       await initStores();
       renderAll();
-      refresh();
+      // 保存后立即校验令牌：让「GitHub 接口错误」在填写当场就暴露，而不是等读数据时才报。
+      const okGh = await verifyGithubToken();
+      if (okGh) refresh();
     };
   }
 
