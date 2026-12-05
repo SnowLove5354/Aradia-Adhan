@@ -1,0 +1,14 @@
+{
+  "name": "thesis-vault",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "毕业论文（设计）材料版本管理平台：GitHub 版本控制 + Supabase 辅助存储校验 + 自定义其他材料，纯静态免构建。",
+  "homepage": ".",
+  "scripts": {
+    "test": "node --test test/core.test.cjs",
+    "serve": "python3 -m http.server 8080"
+  },
+  "keywords": ["thesis", "version-control", "github-pages", "supabase"],
+  "license": "MIT"
+}

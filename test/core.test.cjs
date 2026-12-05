@@ -1,0 +1,382 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+// 内存版 localStorage：模拟浏览器本机存储（凭据只存在这里）
+function makeStorage() {
+  const map = new Map();
+  return {
+    getItem: k => (map.has(String(k)) ? map.get(String(k)) : null),
+    setItem: (k, v) => { map.set(String(k), String(v)); },
+    removeItem: k => { map.delete(String(k)); },
+    clear: () => map.clear(),
+    get length() { return map.size; },
+    key: i => Array.from(map.keys())[i] ?? null
+  };
+}
+
+// 模拟浏览器 window 环境，顺序执行 UMD 脚本，从 window.PVM 取导出
+const window = {};
+window.window = window;
+const context = vm.createContext(Object.assign(window, {
+  console,
+  crypto,
+  TextEncoder,
+  TextDecoder,
+  URL,
+  setTimeout,
+  clearTimeout,
+  Uint8Array,
+  Buffer,
+  Blob: class {},
+  localStorage: makeStorage(),
+  document: { createElement: () => ({}) }
+}));
+
+const jsDir = path.join(__dirname, '..', 'assets', 'js');
+for (const f of ['config.js', 'hash.js', 'supabase.js']) {
+  vm.runInContext(fs.readFileSync(path.join(jsDir, f), 'utf8'), context, { filename: f });
+}
+const { PVM } = window;
+
+const {
+  MATERIALS, currentPath, historyPath, metaPath, isGithubConfigured,
+  detectKeyFormat, isBrowserSafeKey, extraSlug, newExtraId, DEFAULT_CONFIG
+} = PVM;
+const {
+  bytesToBase64, base64ToBytes, sha1Hex, gitBlobSha, shortSha, bytesEqual,
+  formatBytes, formatDate, escapeHtml
+} = PVM;
+
+const cfg = { materialsDir: 'thesis-materials' };
+const enc = s => new TextEncoder().encode(s);
+
+test('材料清单覆盖材料袋 9 项，第 9 项可选', () => {
+  assert.equal(MATERIALS.length, 9);
+  const codes = MATERIALS.map(m => m.code);
+  for (let i = 0; i < 9; i++) assert.equal(codes[i], `M0${i + 1}`);
+  assert.equal(MATERIALS[8].required, false);
+  assert.equal(MATERIALS.slice(0, 8).every(m => m.required), true);
+  assert.equal(MATERIALS[7].name, '毕业论文（设计）');
+});
+
+test('仓库路径规则：当前版固定路径、历史版含版本号与短 SHA、元数据固定', () => {
+  assert.equal(currentPath(cfg, 'thesis', '论文.docx'), 'thesis-materials/thesis/current/论文.docx');
+  assert.equal(historyPath(cfg, 'thesis', 3, 'abcdef0', '论文.docx'),
+    'thesis-materials/thesis/history/v3_abcdef0__论文.docx');
+  assert.equal(metaPath(cfg), 'thesis-materials/meta.json');
+});
+
+test('GitHub 配置完整性判断', () => {
+  assert.equal(isGithubConfigured({ githubToken: 't', owner: 'o', repo: 'r', branch: 'main' }), true);
+  assert.equal(isGithubConfigured({ githubToken: '', owner: 'o', repo: 'r', branch: 'main' }), false);
+});
+
+test('base64 往返与中文一致', () => {
+  const bytes = enc('毕业论文 thesis ✓');
+  const b64 = bytesToBase64(bytes);
+  assert.equal(typeof b64, 'string');
+  const back = base64ToBytes(b64);
+  assert.deepEqual(Array.from(back), Array.from(bytes));
+});
+
+test('SHA-1 标准向量正确', async () => {
+  assert.equal(await sha1Hex(enc('')), 'da39a3ee5e6b4b0d3255bfef95601890afd80709');
+  assert.equal(await sha1Hex(enc('abc')), 'a9993e364706816aba3e25717850c26c9cd0d89d');
+});
+
+test('git blob SHA 与 git 规则一致（空 blob / "a" 的标准值）', async () => {
+  assert.equal(await gitBlobSha(enc('')), 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391');
+  // git hash-object 对单字符 a：SHA-1("blob 1\0a")
+  assert.equal(await gitBlobSha(enc('a')), '2e65efe2a145dda7ee51d1741299f848e5bf752e');
+});
+
+test('短 SHA 截取', () => {
+  assert.equal(shortSha('abcdef123456'), 'abcdef1');
+  assert.equal(shortSha('abcdef123456', 10), 'abcdef1234');
+});
+
+test('字节大小格式化', () => {
+  assert.equal(formatBytes(0), '0 B');
+  assert.equal(formatBytes(1023), '1023 B');
+  assert.equal(formatBytes(2048), '2.0 KB');
+  assert.equal(formatBytes(5 * 1024 * 1024), '5.0 MB');
+});
+
+test('日期格式化与 HTML 转义', () => {
+  assert.match(formatDate('2026-04-01T09:05:00Z'), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.equal(formatDate(''), '—');
+  assert.equal(escapeHtml('<a href="x">&'), '&lt;a href=&quot;x&quot;&gt;&amp;');
+});
+
+/* ============ 密钥兼容 / 其他材料 ============ */
+
+const b64url = obj => Buffer.from(JSON.stringify(obj)).toString('base64')
+  .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+test('Supabase 密钥格式识别：新版 publishable / secret', () => {
+  assert.equal(detectKeyFormat('').type, 'empty');
+  assert.equal(detectKeyFormat('sb_publishable_AbCd1234').type, 'publishable');
+  assert.equal(detectKeyFormat('sb_publishable_AbCd1234').browserSafe, true);
+  assert.equal(detectKeyFormat('sb_secret_AbCd1234').type, 'secret');
+  assert.equal(detectKeyFormat('sb_secret_AbCd1234').browserSafe, false);
+  assert.equal(detectKeyFormat('sbp_abcdef').type, 'management');
+  assert.equal(detectKeyFormat('随便一串字符').type, 'unknown');
+});
+
+test('Supabase 密钥格式识别：旧版 anon / service_role JWT', () => {
+  const anonJwt = `${b64url({ alg: 'HS256', typ: 'JWT' })}.${b64url({ iss: 'supabase', role: 'anon' })}.sig`;
+  const srJwt = `${b64url({ alg: 'HS256', typ: 'JWT' })}.${b64url({ iss: 'supabase', role: 'service_role' })}.sig`;
+  assert.equal(detectKeyFormat(anonJwt).type, 'legacy-anon');
+  assert.equal(detectKeyFormat(anonJwt).role, 'anon');
+  assert.equal(detectKeyFormat(anonJwt).browserSafe, true);
+  assert.equal(detectKeyFormat(srJwt).type, 'legacy-service');
+  assert.equal(detectKeyFormat(srJwt).role, 'service_role');
+  assert.equal(detectKeyFormat(srJwt).browserSafe, false);
+  assert.equal(isBrowserSafeKey('sb_publishable_x'), true);
+  assert.equal(isBrowserSafeKey('sb_secret_x'), false);
+  assert.equal(isBrowserSafeKey(anonJwt), true);
+  assert.equal(isBrowserSafeKey(srJwt), false);
+});
+
+test('其他材料：ID、仓库路径与版本规则复用材料规则', () => {
+  const id = newExtraId();
+  assert.match(id, /^e[a-z0-9]+$/);
+  assert.notEqual(newExtraId(), id);
+  assert.equal(extraSlug('e123'), 'extras/e123');
+  assert.equal(currentPath(cfg, extraSlug('e123'), '图纸.pdf'), 'thesis-materials/extras/e123/current/图纸.pdf');
+  assert.equal(historyPath(cfg, extraSlug('e123'), 2, 'abcdef0', '图纸.pdf'),
+    'thesis-materials/extras/e123/history/v2_abcdef0__图纸.pdf');
+});
+
+test('恒定时间字节比较', () => {
+  assert.equal(bytesEqual(enc('pw'), enc('pw')), true);
+  assert.equal(bytesEqual(enc('pw'), enc('pW')), false);
+  assert.equal(bytesEqual(enc('pw'), enc('pww')), false);
+});
+
+/* ============ 配置来源：内置默认值 ← 部署注入 ← 本机保存 ============ */
+
+test('部署注入层：环境变量名写法生效并标出来源', () => {
+  PVM.clearLocalConfig();
+  window.PVM_RUNTIME_CONFIG = {
+    PVM_GITHUB_OWNER: 'actions-owner',
+    PVM_GITHUB_REPO: 'actions-repo',
+    PVM_SUPABASE_URL: 'https://demo.supabase.co',
+    PVM_ENABLE_STORAGE_BACKUP: 'false',
+    PVM_MATERIALS_DIR: 'thesis-materials'
+  };
+  const c = PVM.getConfig();
+  assert.equal(c.owner, 'actions-owner');
+  assert.equal(c.repo, 'actions-repo');
+  assert.equal(c.supabaseUrl, 'https://demo.supabase.co');
+  assert.equal(c.enableStorageBackup, false);
+  assert.equal(Array.from(PVM.runtimeConfigFields()).sort().join(','),
+    'enableStorageBackup,materialsDir,owner,repo,supabaseUrl');
+  assert.equal(PVM.hasRuntimeConfig(), true);
+  assert.equal(PVM.configSource('owner'), 'actions');
+  assert.equal(PVM.configSource('branch'), 'default');
+  window.PVM_RUNTIME_CONFIG = {};
+});
+
+test('部署注入层：字段名写法与布尔字符串归一化', () => {
+  PVM.clearLocalConfig();
+  window.PVM_RUNTIME_CONFIG = { branch: 'release', PVM_ENABLE_STORAGE_BACKUP: 'no' };
+  const c = PVM.getConfig();
+  assert.equal(c.branch, 'release');
+  assert.equal(c.enableStorageBackup, false);
+  assert.equal(PVM.configSource('branch'), 'actions');
+  window.PVM_RUNTIME_CONFIG = {};
+});
+
+test('未注入环境变量、本机也未保存：仅内置默认值，来源均为 default', () => {
+  PVM.clearLocalConfig();
+  window.PVM_RUNTIME_CONFIG = {};
+  const c = PVM.getConfig();
+  assert.equal(c.owner, '');
+  assert.equal(c.repo, '');
+  assert.equal(c.githubToken, '');
+  assert.equal(c.branch, DEFAULT_CONFIG.branch);
+  assert.equal(c.materialsDir, DEFAULT_CONFIG.materialsDir);
+  assert.equal(c.storageBucket, DEFAULT_CONFIG.storageBucket);
+  assert.equal(c.enableStorageBackup, true);
+  assert.equal(PVM.hasRuntimeConfig(), false);
+  assert.equal(PVM.runtimeConfigFields().length, 0);
+  assert.equal(PVM.configSource('owner'), 'default');
+  assert.equal(isGithubConfigured(c), false);
+});
+
+test('不再暴露仓库配置文件层接口；本机凭据接口仅用于「连接」面板', () => {
+  for (const fn of ['saveConfig', 'clearConfig', 'setRepoConfig', 'getRepoConfig',
+    'clearRepoConfig', 'repoConfigFields', 'buildRepoConfigFile', 'parseRepoConfigFile']) {
+    assert.equal(typeof PVM[fn], 'undefined', `不应再暴露 ${fn}`);
+  }
+  for (const fn of ['getLocalConfig', 'saveLocalConfig', 'clearLocalConfig', 'hasLocalConfig', 'localConfigFields']) {
+    assert.equal(typeof PVM[fn], 'function', `应提供本机凭据接口 ${fn}`);
+  }
+  assert.equal(PVM.SENSITIVE_FIELDS.join(','), 'githubToken,supabaseKey');
+  assert.equal(PVM.INJECTABLE_FIELDS.includes('githubToken'), false);
+  assert.equal(PVM.INJECTABLE_FIELDS.includes('supabaseKey'), false);
+  assert.equal(PVM.INJECTABLE_FIELDS.includes('owner'), true);
+});
+
+/* ============ 公开部署：凭据只保存在本机浏览器 ============ */
+
+test('本机凭据层：保存、读取、字段枚举与清除', () => {
+  PVM.clearLocalConfig();
+  assert.equal(PVM.hasLocalConfig(), false);
+  assert.equal(PVM.localConfigFields().length, 0);
+
+  PVM.saveLocalConfig({ githubToken: 'ghp_local_token', owner: 'me', repo: 'my-data' });
+  assert.equal(PVM.hasLocalConfig(), true);
+  assert.equal(PVM.localConfigFields().slice().sort().join(','), 'githubToken,owner,repo');
+  assert.equal(PVM.getLocalConfig().githubToken, 'ghp_local_token');
+  const c = PVM.getConfig();
+  assert.equal(c.githubToken, 'ghp_local_token');
+  assert.equal(c.owner, 'me');
+  assert.equal(isGithubConfigured(c), true);
+
+  // 留空清除该字段；未传入的字段保持不变
+  PVM.saveLocalConfig({ githubToken: null, repo: '' });
+  assert.equal('githubToken' in PVM.getLocalConfig(), false);
+  assert.equal('repo' in PVM.getLocalConfig(), false);
+  assert.equal(PVM.getLocalConfig().owner, 'me');
+
+  PVM.clearLocalConfig();
+  assert.equal(PVM.hasLocalConfig(), false);
+  assert.equal(PVM.getConfig().owner, '');
+});
+
+test('配置合并优先级：本机保存 > 部署注入 > 内置默认值', () => {
+  PVM.clearLocalConfig();
+  window.PVM_RUNTIME_CONFIG = { PVM_GITHUB_OWNER: 'actions-owner', PVM_GITHUB_BRANCH: 'release' };
+  PVM.saveLocalConfig({ owner: 'local-owner' });
+  const c = PVM.getConfig();
+  assert.equal(c.owner, 'local-owner');                       // 本机覆盖注入
+  assert.equal(c.branch, 'release');                          // 注入覆盖默认
+  assert.equal(c.materialsDir, DEFAULT_CONFIG.materialsDir);  // 默认兜底
+  assert.equal(PVM.configSource('owner'), 'local');
+  assert.equal(PVM.configSource('branch'), 'actions');
+  assert.equal(PVM.configSource('materialsDir'), 'default');
+  PVM.clearLocalConfig();
+  window.PVM_RUNTIME_CONFIG = {};
+});
+
+test('公开构建：注入层里的敏感字段被忽略，只认本机凭据', () => {
+  PVM.clearLocalConfig();
+  window.PVM_PUBLIC_BUILD = true;
+  window.PVM_RUNTIME_CONFIG = {
+    PVM_GITHUB_OWNER: 'actions-owner',
+    PVM_GITHUB_TOKEN: 'ghp_should_be_ignored',
+    PVM_SUPABASE_KEY: 'sb_secret_should_be_ignored'
+  };
+  const c = PVM.getConfig();
+  assert.equal(c.owner, 'actions-owner');
+  assert.equal(c.githubToken, '');        // 公开构建忽略注入的令牌
+  assert.equal(c.supabaseKey, '');
+  assert.equal(PVM.runtimeConfigFields().includes('githubToken'), false);
+
+  PVM.saveLocalConfig({ githubToken: 'ghp_local' });
+  assert.equal(PVM.getConfig().githubToken, 'ghp_local');   // 本机凭据仍然生效
+
+  PVM.clearLocalConfig();
+  window.PVM_PUBLIC_BUILD = false;
+  assert.equal(PVM.getConfig().githubToken, 'ghp_should_be_ignored'); // 私有部署（非公开构建）仍兼容注入
+  delete window.PVM_PUBLIC_BUILD;
+  window.PVM_RUNTIME_CONFIG = {};
+});
+
+/* ============ 生成脚本：环境变量 → runtime-config.js ============ */
+
+const { spawnSync } = require('node:child_process');
+const os = require('node:os');
+
+const SCRIPT = path.join(__dirname, '..', 'scripts', 'make-runtime-config.mjs');
+const REPO_SHELL = path.join(__dirname, '..', 'assets', 'js', 'runtime-config.js');
+
+test('生成脚本：环境变量 → runtime-config.js，未配置项不注入', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pvm-rt-'));
+  const out = path.join(dir, 'runtime-config.js');
+  const env = Object.assign({}, process.env, {
+    PVM_GITHUB_OWNER: 'actions-owner',
+    PVM_GITHUB_BRANCH: 'release',
+    PVM_SUPABASE_URL: 'https://demo.supabase.co',
+    PVM_ENABLE_STORAGE_BACKUP: 'no'
+  });
+  const r = spawnSync(process.execPath, [SCRIPT, '--out', out, '--quiet'], { env, encoding: 'utf8' });
+  assert.equal(r.status, 0);
+  const text = fs.readFileSync(out, 'utf8');
+  assert.equal(text.includes('PVM_GITHUB_OWNER'), true);
+  assert.equal(text.includes('actions-owner'), true);
+  assert.equal(text.includes('"PVM_ENABLE_STORAGE_BACKUP": false'), true);
+  assert.equal(text.includes('PVM_MATERIALS_DIR'), false);   // 未配置的环境变量不注入
+
+  const sandbox = { window: {} };
+  sandbox.window.window = sandbox.window;
+  vm.runInNewContext(text, sandbox);
+  assert.equal(sandbox.window.PVM_RUNTIME_CONFIG.PVM_GITHUB_OWNER, 'actions-owner');
+  assert.equal(sandbox.window.PVM_RUNTIME_CONFIG.PVM_ENABLE_STORAGE_BACKUP, false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('生成脚本：默认拒绝覆盖仓库空壳，--force 才写入，--reset 可复位', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pvm-shell-'));
+  const dst = path.join(dir, 'runtime-config.js');
+  fs.copyFileSync(REPO_SHELL, dst);
+  const env = Object.assign({}, process.env, { PVM_GITHUB_OWNER: 'actions-owner' });
+
+  const no = spawnSync(process.execPath, [SCRIPT, '--out', dst, '--quiet'], { env, encoding: 'utf8' });
+  assert.equal(no.status, 0);
+  assert.equal(fs.readFileSync(dst, 'utf8'), fs.readFileSync(REPO_SHELL, 'utf8'));
+
+  const forced = spawnSync(process.execPath, [SCRIPT, '--out', dst, '--force', '--quiet'], { env, encoding: 'utf8' });
+  assert.equal(forced.status, 0);
+  assert.equal(fs.readFileSync(dst, 'utf8').includes('generated'), true);
+
+  const reset = spawnSync(process.execPath, [SCRIPT, '--out', dst, '--reset', '--quiet'], { env, encoding: 'utf8' });
+  assert.equal(reset.status, 0);
+  assert.equal(fs.readFileSync(dst, 'utf8').includes('window.PVM_RUNTIME_CONFIG = window.PVM_RUNTIME_CONFIG || {};'), true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('生成脚本 --public：跳过敏感字段并写入公开构建标记', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pvm-public-'));
+  const out = path.join(dir, 'runtime-config.js');
+  const env = Object.assign({}, process.env, {
+    PVM_GITHUB_OWNER: 'actions-owner',
+    PVM_GITHUB_TOKEN: 'ghp_should_not_appear',
+    PVM_SUPABASE_KEY: 'sb_secret_should_not_appear'
+  });
+  const r = spawnSync(process.execPath, [SCRIPT, '--out', out, '--public', '--force', '--quiet'], { env, encoding: 'utf8' });
+  assert.equal(r.status, 0);
+  const text = fs.readFileSync(out, 'utf8');
+  assert.equal(text.includes('ghp_should_not_appear'), false);
+  assert.equal(text.includes('sb_secret_should_not_appear'), false);
+  assert.equal(text.includes('window.PVM_PUBLIC_BUILD = true;'), true);
+  assert.equal(text.includes('actions-owner'), true);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('生成脚本 --allow-secrets：仅私有部署场景才注入敏感字段', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pvm-secret-'));
+  const out = path.join(dir, 'runtime-config.js');
+  const env = Object.assign({}, process.env, {
+    PVM_GITHUB_OWNER: 'actions-owner',
+    PVM_GITHUB_TOKEN: 'ghp_private_only'
+  });
+  const r = spawnSync(process.execPath, [SCRIPT, '--out', out, '--allow-secrets', '--force', '--quiet'], { env, encoding: 'utf8' });
+  assert.equal(r.status, 0);
+  const text = fs.readFileSync(out, 'utf8');
+  assert.equal(text.includes('ghp_private_only'), true);
+  assert.equal(text.includes('window.PVM_PUBLIC_BUILD'), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('仓库内的 runtime-config.js 始终保持空壳（不含凭据）', () => {
+  const text = fs.readFileSync(REPO_SHELL, 'utf8');
+  assert.equal(text.includes('generated'), false);
+  assert.equal(text.includes('github_pat_'), false);
+  assert.equal(text.includes('window.PVM_RUNTIME_CONFIG = window.PVM_RUNTIME_CONFIG || {};'), true);
+});

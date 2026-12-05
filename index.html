@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>论文材料版本管理平台 · Thesis Vault</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f172a'/%3E%3Ctext x='16' y='23' font-size='18' text-anchor='middle' fill='%23ffffff' font-family='serif'%3E%E6%A1%A3%3C/text%3E%3C/svg%3E">
+  <meta name="description" content="毕业论文（设计）材料版本管理：GitHub 文件版本控制 + Supabase 辅助存储校验，可公开部署，凭据只存本机浏览器">
+  <link rel="stylesheet" href="assets/css/style.css">
+  <!-- Supabase 浏览器端 SDK（UMD 全局变量 supabase）；2.120.0 起完整支持新版 API 密钥（sb_publishable_…） -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.min.js" defer></script>
+  <!-- 运行时配置：仓库内是空壳；GitHub Actions 部署前用 Variables 生成非敏感内容（公开构建） -->
+  <script src="assets/js/runtime-config.js" defer></script>
+  <script src="assets/js/config.js" defer></script>
+  <script src="assets/js/hash.js" defer></script>
+  <script src="assets/js/github.js" defer></script>
+  <script src="assets/js/supabase.js" defer></script>
+  <script src="assets/js/app.js" defer></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">档</div>
+        <div>
+          <div class="brand-name">论文材料库</div>
+          <div class="brand-sub">Thesis Vault</div>
+        </div>
+      </div>
+      <nav class="nav">
+        <a class="nav-item" href="#overview"><span class="nav-ico">▤</span>总览</a>
+        <a class="nav-item" href="#materials"><span class="nav-ico">▦</span>材料清单</a>
+        <a class="nav-item" href="#extras"><span class="nav-ico">＋</span>其他材料</a>
+        <a class="nav-item" href="#versions"><span class="nav-ico">⟳</span>版本与校验</a>
+        <a class="nav-item" href="#cover"><span class="nav-ico">✦</span>材料袋信息</a>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="side-line">文件版本：GitHub Commit</div>
+        <div class="side-line">辅助校验：Supabase</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <h1 id="page-title">长春电子科技学院 · 毕业论文（设计）材料管理</h1>
+        <div class="badges">
+          <span class="badge badge-off" id="badge-gh">GitHub：未连接</span>
+          <span class="badge badge-off" id="badge-sp">Supabase：未配置</span>
+          <span class="badge badge-off" id="badge-cred">凭据：未保存</span>
+          <button type="button" class="btn btn-mini" id="btn-connect">连接</button>
+        </div>
+      </header>
+      <section class="view" id="view"></section>
+    </main>
+  </div>
+
+  <dialog id="dialog" class="dlg"></dialog>
+
+  <div id="toast-box" class="toast-box"></div>
+
+  <div id="loading-mask" class="loading-mask hidden">
+    <div class="loading-card"><span class="spinner"></span><span id="loading-text">处理中…</span></div>
+  </div>
+</body>
+</html>
