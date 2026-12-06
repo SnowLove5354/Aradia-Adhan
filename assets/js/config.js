@@ -338,6 +338,40 @@
     return `e${Date.now().toString(36)}${rnd}`;
   }
 
+  // ------------------------------------------------------------- 同名文件版本分组
+  /**
+   * 把某条目的全部版本记录按「同名文件」分组。
+   * 「同名」判定：文件名完全相同（与仓库 history 路径的 __<文件名> 段保持一致，不做大小写或空格归一）。
+   * 组内按版本号从新到旧；组间按该文件最新版本的上传时间从新到旧。
+   * 纯函数，不发起任何请求，便于离线单元测试。
+   * @param {Array<{versionNo:number,fileName:string,uploadedAt?:string}>} versions 版本记录数组
+   * @returns {Array<{fileName:string,count:number,versions:Array}>}
+   */
+  function groupVersionsByName(versions) {
+    const list = (Array.isArray(versions) ? versions : []).filter(v => v && v.fileName);
+    const map = new Map();
+    list.forEach(v => {
+      const name = String(v.fileName);
+      if (!map.has(name)) map.set(name, []);
+      map.get(name).push(v);
+    });
+    const timeOf = v => {
+      const t = Date.parse((v && v.uploadedAt) || '');
+      return Number.isNaN(t) ? 0 : t;
+    };
+    const groups = Array.from(map.entries()).map(([fileName, vs]) => {
+      const sorted = vs.slice().sort((a, b) => (Number(b.versionNo) || 0) - (Number(a.versionNo) || 0));
+      return { fileName, count: sorted.length, versions: sorted };
+    });
+    groups.sort((a, b) => {
+      const at = timeOf(a.versions[0]);
+      const bt = timeOf(b.versions[0]);
+      if (bt !== at) return bt - at;
+      return (Number(b.versions[0].versionNo) || 0) - (Number(a.versions[0].versionNo) || 0);
+    });
+    return groups;
+  }
+
   /** 配置字段 → 展示用的中文名（供文档与界面使用）。 */
   const FIELD_LABELS = {
     githubToken: 'GitHub 令牌',
@@ -389,7 +423,8 @@
     historyPath,
     metaPath,
     extraSlug,
-    newExtraId
+    newExtraId,
+    groupVersionsByName
   });
 
   if (typeof module !== 'undefined' && module.exports) {
@@ -397,7 +432,7 @@
       MATERIALS, PROFILE_FIELDS, DEFAULT_CONFIG, EXTRA_CATEGORIES,
       CONFIG_FIELDS, SENSITIVE_FIELDS, INJECTABLE_FIELDS, LOCAL_FIELDS,
       BOOL_FIELDS, ENV_FIELD_MAP, FIELD_LABELS,
-      currentPath, historyPath, metaPath, extraSlug, newExtraId,
+      currentPath, historyPath, metaPath, extraSlug, newExtraId, groupVersionsByName,
       isGithubConfigured, isSupaConfigured, detectKeyFormat, isBrowserSafeKey, base64UrlDecode,
       normalizeRuntimeConfig, getConfig, configSource,
       getRuntimeConfig, hasRuntimeConfig, runtimeConfigFields, isPublicBuild,

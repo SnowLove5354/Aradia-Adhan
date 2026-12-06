@@ -43,7 +43,7 @@ const { PVM } = window;
 
 const {
   MATERIALS, currentPath, historyPath, metaPath, isGithubConfigured,
-  detectKeyFormat, isBrowserSafeKey, extraSlug, newExtraId, DEFAULT_CONFIG
+  detectKeyFormat, isBrowserSafeKey, extraSlug, newExtraId, DEFAULT_CONFIG, groupVersionsByName
 } = PVM;
 const {
   bytesToBase64, base64ToBytes, sha1Hex, gitBlobSha, shortSha, bytesEqual,
@@ -531,4 +531,36 @@ test('非快进 409：重读分支后自动重做一次，不丢弃本次内容'
     assert.equal(res.commitSha, 'c2');
     assert.equal(patchCount, 2, 'PATCH 应尝试两次');
   } finally { delete window.fetch; }
+});
+
+// ------------------------------------------------------------- 同名文件历史版本分组
+test('同名文件分组：同文件名归并、组内版本号倒序、组间按最新时间倒序', () => {
+  const groups = groupVersionsByName([
+    { versionNo: 1, fileName: '毕业论文.docx', uploadedAt: '2026-03-01T10:00:00Z' },
+    { versionNo: 2, fileName: '毕业论文.docx', uploadedAt: '2026-03-05T10:00:00Z' },
+    { versionNo: 3, fileName: '开题报告.pdf', uploadedAt: '2026-03-08T10:00:00Z' },
+    { versionNo: 4, fileName: '毕业论文.docx', uploadedAt: '2026-03-09T10:00:00Z' }
+  ]);
+  assert.equal(groups.length, 2);
+  // 组间：毕业论文.docx 的最新版本时间更晚，排在前
+  assert.equal(groups[0].fileName, '毕业论文.docx');
+  assert.equal(groups[0].count, 3);
+  // 组内：版本号从新到旧
+  assert.deepEqual(Array.from(groups[0].versions, v => v.versionNo), [4, 2, 1]);
+  assert.equal(groups[1].fileName, '开题报告.pdf');
+  assert.deepEqual(Array.from(groups[1].versions, v => v.versionNo), [3]);
+});
+
+test('同名文件分组：忽略缺文件名的记录、容忍空输入、大小写视为不同名', () => {
+  assert.equal(groupVersionsByName([]).length, 0);
+  assert.equal(groupVersionsByName(null).length, 0);
+  assert.equal(groupVersionsByName(undefined).length, 0);
+  const groups = groupVersionsByName([
+    { versionNo: 1, fileName: '' },
+    { versionNo: 2, fileName: null },
+    { versionNo: 3, fileName: 'a.pdf' },
+    { versionNo: 4, fileName: 'A.pdf' }
+  ]);
+  assert.equal(groups.length, 2);
+  assert.deepEqual(Array.from(groups, g => g.fileName).sort(), ['A.pdf', 'a.pdf']);
 });

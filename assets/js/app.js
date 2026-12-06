@@ -18,7 +18,7 @@
     detectKeyFormat, isBrowserSafeKey, configSource,
     runtimeConfigFields, isPublicBuild,
     getLocalConfig, saveLocalConfig, clearLocalConfig, hasLocalConfig, localConfigFields,
-    currentPath, historyPath, metaPath, extraSlug, newExtraId,
+    currentPath, historyPath, metaPath, extraSlug, newExtraId, groupVersionsByName,
     bytesToBase64, readFileBytes, sha1Hex, gitBlobSha, shortSha, bytesEqual,
     formatBytes, formatDate, todayStr, escapeHtml, triggerDownload,
     GithubStore, SupaStore, SUPA_TABLES
@@ -77,6 +77,7 @@
   function confirmDialog(title, text, okLabel) {
     return new Promise(resolve => {
       const dlg = $('#dialog');
+      dlg.className = 'dlg';
       dlg.innerHTML = `
         <div class="dlg-body">
           <h3>${escapeHtml(title)}</h3>
@@ -339,6 +340,7 @@
     const local = getLocalConfig();
     const injected = runtimeConfigFields();
     const dlg = $('#dialog');
+    dlg.className = 'dlg';
     dlg.innerHTML = `
       <form method="dialog" class="dlg-body" id="connect-form">
         <h3>连接数据仓库</h3>
@@ -444,6 +446,7 @@
     if (!entry) return;
     const next = entry.rec.currentVersion + 1;
     const dlg = $('#dialog');
+    dlg.className = 'dlg';
     dlg.innerHTML = `
       <form method="dialog" class="dlg-body" id="upload-form">
         <h3>上传新版本 · ${escapeHtml(entry.name)}</h3>
@@ -484,9 +487,12 @@
     const note = $('#up-note').value.trim();
     const btn = $('#up-ok');
     btn.disabled = true;
+    // 窗口可能在流程中已被自动关闭，窗口内的写入一律先做存在性检查，避免二次操作抛错。
+    const setStatus = t => { const s = $('#up-status'); if (s) s.textContent = t; };
+    const closeDialog = () => { const d = $('#dialog'); if (d && d.open) d.close(); };
 
     try {
-      $('#up-status').textContent = '①/④ 正在读取文件并计算 SHA-1 校验值…';
+      setStatus('①/③ 正在读取文件并计算 SHA-1 校验值…');
       const bytes = await readFileBytes(file);
       const [sha1, gsha] = await Promise.all([sha1Hex(bytes), gitBlobSha(bytes)]);
       const sha7 = shortSha(sha1);
@@ -516,7 +522,7 @@
       const metaBase64 = bytesToBase64(new TextEncoder().encode(JSON.stringify(state.meta, null, 2)));
       const fileBase64 = bytesToBase64(bytes);
 
-      $('#up-status').textContent = '②/④ 正在提交到 GitHub（blobs → tree → commit）…';
+      setStatus('②/③ 正在提交到 GitHub（blobs → tree → commit）…');
       const prefix = kind === 'extra' ? `[其他 ${entry.name}]` : `[${entry.code} ${entry.name}]`;
       const res = await state.gh.commitFiles(
         [
@@ -530,8 +536,14 @@
       record.commitSha = res.commitSha;
       record.commitUrl = `https://github.com/${state.cfg.owner}/${state.cfg.repo}/commit/${res.commitSha}`;
 
+      // 文件本体已提交到 GitHub —— 在此立即自动关闭提交窗口；
+      // 后续 Supabase 元数据与云端备份只作辅助同步，不再让窗口一直挂着等待。
+      setStatus('③/③ 已提交，正在关闭…');
+      closeDialog();
+      toast(`${entry.name} v${versionNo} 已提交（commit ${shortSha(res.commitSha)}）`, 'ok');
+      renderAll();
+
       if (state.supa) {
-        $('#up-status').textContent = '③/④ 正在写入 Supabase 元数据并上传云端备份…';
         try {
           const common = {
             current_version: versionNo, pages: rec.pages,
@@ -558,18 +570,14 @@
           if (state.cfg.enableStorageBackup) {
             await state.supa.storageUpload(record.storagePath, bytes, file.type || 'application/octet-stream');
           }
+          toast('Supabase 元数据与云端备份已同步', 'ok');
         } catch (se) {
           toast(`GitHub 版本已提交，但 Supabase 同步失败：${se.message} 可稍后在“版本与校验”页补同步。`, 'error');
         }
       }
-
-      $('#up-status').textContent = '④/④ 完成，正在刷新…';
-      $('#dialog').close();
-      toast(`${entry.name} v${versionNo} 已提交（commit ${shortSha(res.commitSha)}）`, 'ok');
-      renderAll();
     } catch (e) {
       btn.disabled = false;
-      $('#up-status').textContent = `提交失败：${e.message}`;
+      setStatus(`提交失败：${e.message}`);
       toast(e.message, 'error');
       try { if (state.gh) { const { meta } = await loadMetaFromGithub(); state.meta = meta; renderAll(); } } catch (_) { /* ignore */ }
     }
@@ -611,6 +619,63 @@
     } finally {
       setLoading(false);
     }
+  }
+
+  // ------------------------------------------------------------- 同名文件历史版本
+  /**
+   * 查看某条目（材料 / 其他材料）按「同名文件」分组的历史版本，并可下载任意旧版本。
+   * 历史文件永久保存在仓库 history 目录（只增不改），因此同名的每一次上传都能取回。
+   * @param {string} kind 'material' | 'extra'
+   * @param {string} key  材料 slug 或自定义材料 id
+   * @param {string} [focusFileName] 从版本时间线进入时高亮该文件名对应的分组
+   */
+  function openHistoryDialog(kind, key, focusFileName) {
+    const entry = entryOf(kind, key);
+    if (!entry) { toast('找不到该条目', 'error'); return; }
+    const versions = entry.rec.versions || [];
+    if (!versions.length) { toast(`“${entry.name}”还没有任何版本，先上传首版`, 'error'); return; }
+
+    const groups = groupVersionsByName(versions);
+    const codeLabel = kind === 'extra' ? '其他材料' : `${entry.code} ${entry.name}`;
+
+    const groupHtml = groups.map(g => {
+      const focus = focusFileName && g.fileName === focusFileName;
+      const rows = g.versions.map(v => {
+        const isCurrent = v.versionNo === entry.rec.currentVersion;
+        return `<div class="hist-row">
+          <span class="ver-pill">v${v.versionNo}</span>
+          <span class="hist-badge${isCurrent ? '' : ' hist-badge-old'}">${isCurrent ? '当前版本' : '历史版本'}</span>
+          <span class="hist-time">${formatDate(v.uploadedAt)}</span>
+          <span class="hist-size">${formatBytes(v.size)}</span>
+          <code class="hist-sha" title="${escapeHtml(v.sha1 || '')}">${shortSha(v.sha1 || '')}</code>
+          ${v.commitSha ? `<a class="hist-commit" href="https://github.com/${state.cfg.owner}/${state.cfg.repo}/commit/${v.commitSha}" target="_blank" rel="noopener" title="查看该次提交">commit ${shortSha(v.commitSha)}</a>` : ''}
+          ${v.note ? `<span class="hist-note" title="${escapeHtml(v.note)}">${escapeHtml(v.note)}</span>` : ''}
+          <button type="button" class="btn btn-mini hist-dl" data-v="${v.versionNo}">${isCurrent ? '下载' : '下载旧版'}</button>
+        </div>`;
+      }).join('');
+      return `<section class="hist-group${focus ? ' hist-focus' : ''}">
+        <div class="hist-group-head">
+          <span class="hist-file" title="${escapeHtml(g.fileName)}">📄 ${escapeHtml(g.fileName)}</span>
+          <span class="hist-count">共 ${g.count} 个版本</span>
+        </div>
+        ${rows}
+      </section>`;
+    }).join('');
+
+    const dlg = $('#dialog');
+    dlg.className = 'dlg dlg-wide';
+    dlg.innerHTML = `
+      <div class="dlg-body">
+        <h3>历史版本 · ${escapeHtml(entry.name)}</h3>
+        <p class="dlg-sub">${escapeHtml(codeLabel)} · 共 ${versions.length} 个版本，按<b>同名文件</b>分组；历史文件永久保存在仓库 history 目录，可逐个下载旧版本。</p>
+        <div class="hist-body">${groupHtml}</div>
+        <div class="dlg-actions"><button type="button" class="btn" id="hist-close">关闭</button></div>
+      </div>`;
+    dlg.showModal();
+    $('#hist-close').onclick = () => dlg.close();
+    $$('button[data-v]', dlg).forEach(b => {
+      b.onclick = () => downloadVersion(kind, key, Number(b.dataset.v));
+    });
   }
 
   // ------------------------------------------------------------- 页数 / 封面信息
@@ -659,6 +724,7 @@
   function openAddExtraDialog() {
     if (!state.gh) { toast('尚未连接数据仓库：请点右上角「连接」填写 GitHub 令牌（只保存在本机）', 'error'); return; }
     const dlg = $('#dialog');
+    dlg.className = 'dlg';
     dlg.innerHTML = `
       <form method="dialog" class="dlg-body" id="extra-form">
         <h3>新增其他材料</h3>
@@ -696,13 +762,17 @@
     setLoading(true, '正在创建其他材料…');
     try {
       await commitMetaOnly(`[其他 ${name}] 新建材料条目`);
-      if (state.supa) {
-        try { await state.supa.upsertExtra({ id, name, category, note, current_version: 0, created_at: now }); }
-        catch (e) { toast(`Supabase 同步失败：${e.message}`, 'error'); }
-      }
-      $('#dialog').close();
+      // 仓库提交完成即关闭窗口；Supabase 辅助同步不阻塞窗口。
+      setLoading(false);
+      const dlg = $('#dialog'); if (dlg && dlg.open) dlg.close();
       toast(`已创建“${name}”，可立即上传首版`, 'ok');
       renderAll();
+      if (state.supa) {
+        try {
+          await state.supa.upsertExtra({ id, name, category, note, current_version: 0, created_at: now });
+          toast('Supabase 已同步', 'ok');
+        } catch (e) { toast(`Supabase 同步失败：${e.message}`, 'error'); }
+      }
     } catch (e) { toast(e.message, 'error'); } finally { setLoading(false); }
   }
 
@@ -710,6 +780,7 @@
     const x = state.meta.extras[id];
     if (!x) return;
     const dlg = $('#dialog');
+    dlg.className = 'dlg';
     dlg.innerHTML = `
       <form method="dialog" class="dlg-body" id="rename-form">
         <h3>编辑其他材料</h3>
@@ -732,13 +803,17 @@
       setLoading(true, '正在保存…');
       try {
         await commitMetaOnly(`[其他 ${x.name}] 更新条目信息`);
-        if (state.supa) {
-          try { await state.supa.upsertExtra({ id, name: x.name, category: x.category, note: x.note }); }
-          catch (err) { toast(`Supabase 同步失败：${err.message}`, 'error'); }
-        }
-        $('#dialog').close();
+        // 仓库提交完成即关闭窗口；Supabase 辅助同步不阻塞窗口。
+        setLoading(false);
+        const dlg = $('#dialog'); if (dlg && dlg.open) dlg.close();
         toast('已保存', 'ok');
         renderAll();
+        if (state.supa) {
+          try {
+            await state.supa.upsertExtra({ id, name: x.name, category: x.category, note: x.note });
+            toast('Supabase 已同步', 'ok');
+          } catch (err) { toast(`Supabase 同步失败：${err.message}`, 'error'); }
+        }
       } catch (err) { toast(err.message, 'error'); } finally { setLoading(false); }
     };
   }
@@ -1036,6 +1111,7 @@
               <button type="button" class="btn btn-mini" data-act="pages">保存</button>
             </label>
             <span class="mat-actions">
+              <button type="button" class="btn btn-mini" data-act="history" ${mat.versions.length ? '' : 'disabled'}>历史版本<span class="btn-count">${mat.versions.length}</span></button>
               <button type="button" class="btn btn-mini" data-act="download" ${cur ? '' : 'disabled'}>下载当前版</button>
               <button type="button" class="btn btn-primary btn-mini" data-act="upload">${cur ? '上传新版本' : '上传首版'}</button>
             </span>
@@ -1046,6 +1122,7 @@
           const act = btn.dataset.act;
           if (act === 'upload') openUploadDialog('material', m.slug);
           if (act === 'download') downloadVersion('material', m.slug, mat.currentVersion);
+          if (act === 'history') openHistoryDialog('material', m.slug);
           if (act === 'pages') savePages('material', m.slug);
         });
       });
@@ -1090,6 +1167,7 @@
             <span class="mat-actions">
               <button type="button" class="btn btn-mini" data-act="edit">编辑</button>
               <button type="button" class="btn btn-mini btn-danger-ghost" data-act="delete">删除</button>
+              <button type="button" class="btn btn-mini" data-act="history" ${x.versions.length ? '' : 'disabled'}>历史版本<span class="btn-count">${x.versions.length}</span></button>
               <button type="button" class="btn btn-mini" data-act="download" ${cur ? '' : 'disabled'}>下载当前版</button>
               <button type="button" class="btn btn-primary btn-mini" data-act="upload">${cur ? '上传新版本' : '上传首版'}</button>
             </span>
@@ -1100,6 +1178,7 @@
           const act = btn.dataset.act;
           if (act === 'upload') openUploadDialog('extra', x.id);
           if (act === 'download') downloadVersion('extra', x.id, x.currentVersion);
+          if (act === 'history') openHistoryDialog('extra', x.id);
           if (act === 'edit') openRenameExtraDialog(x.id);
           if (act === 'delete') deleteExtra(x.id);
         });
@@ -1140,7 +1219,8 @@
             <td>${r.commitSha ? `<a href="https://github.com/${state.cfg.owner}/${state.cfg.repo}/commit/${r.commitSha}" target="_blank" rel="noopener">${shortSha(r.commitSha)}</a>` : '—'}</td>
             <td class="cell-nowrap">${formatDate(r.uploadedAt)}</td>
             <td class="cell-note">${escapeHtml(r.note || '')}</td>
-            <td><button class="btn btn-mini" data-dl-kind="${r.entry.kind}" data-dl-key="${r.entry.key}" data-v="${r.versionNo}">下载</button></td>
+            <td class="cell-acts"><button class="btn btn-mini" data-dl-kind="${r.entry.kind}" data-dl-key="${escapeHtml(r.entry.key)}" data-v="${r.versionNo}">下载</button>
+              <button class="btn btn-mini" data-hist-kind="${r.entry.kind}" data-hist-key="${escapeHtml(r.entry.key)}" data-hist-file="${escapeHtml(r.fileName)}">同名历史</button></td>
           </tr>`).join('') + '</tbody></table></div>'
           : '<div class="empty">暂无版本。</div>'}
       </section>`;
@@ -1150,6 +1230,7 @@
     $('#btn-sync-meta', view).onclick = () => syncToSupa(false);
     $('#btn-sync-files', view).onclick = () => syncToSupa(true);
     $$('button[data-dl-kind]', view).forEach(b => b.onclick = () => downloadVersion(b.dataset.dlKind, b.dataset.dlKey, Number(b.dataset.v)));
+    $$('button[data-hist-kind]', view).forEach(b => b.onclick = () => openHistoryDialog(b.dataset.histKind, b.dataset.histKey, b.dataset.histFile));
   }
 
   // ------------------------------------------------------------- 渲染：材料袋封面

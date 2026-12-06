@@ -279,6 +279,27 @@ h1, h2, h3 { margin: 0; font-weight: 700; }
 .probe-err .probe-label { color: var(--red-dark); }
 .probe-detail { color: var(--ink-soft); overflow-wrap: anywhere; }
 
+/* ---------------- 同名文件历史版本 ---------------- */
+.mat-actions { flex-wrap: wrap; }
+.btn-count { display: inline-block; margin-left: 5px; font-size: 11px; opacity: .72; }
+.dlg.dlg-wide { width: min(820px, 94vw); }
+.hist-body { max-height: 62vh; overflow-y: auto; margin: 6px 2px 4px 0; }
+.hist-group { border: 1px solid var(--line); border-radius: 12px; background: #fff; padding: 12px 14px; margin-bottom: 12px; }
+.hist-group.hist-focus { border-color: var(--red); box-shadow: 0 0 0 2px rgba(176, 51, 44, .14); }
+.hist-group-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.hist-file { font-size: 14px; font-weight: 600; word-break: break-all; }
+.hist-count { font-size: 12px; color: var(--ink-soft); }
+.hist-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding-top: 8px; font-size: 12.5px; color: var(--ink-soft); }
+.hist-row + .hist-row { border-top: 1px dashed var(--line); margin-top: 8px; }
+.hist-badge { font-size: 11px; padding: 1px 7px; border-radius: 99px; background: #e7f3ec; color: var(--green); border: 1px solid #b9dcc8; }
+.hist-badge-old { background: #f4efe2; color: var(--ink-soft); border-color: var(--line); }
+.hist-sha { color: var(--red-dark); }
+.hist-commit { font-size: 12px; }
+.hist-note { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hist-dl { margin-left: auto; }
+.cell-acts { white-space: nowrap; }
+.cell-acts .btn + .btn { margin-left: 6px; }
+
 /* ---------------- 响应式 ---------------- */
 @media (max-width: 960px) {
   .app { flex-direction: column; }
