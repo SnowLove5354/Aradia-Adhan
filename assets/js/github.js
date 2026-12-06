@@ -45,7 +45,18 @@
       return { status, message: '未找到仓库（404）：请核对「连接」面板里的仓库所有者与仓库名，或令牌无权访问私有仓库。', hint: '仓库名区分大小写；私有仓库须在令牌授权范围内。' };
     }
     if (status === 409) {
-      return { status, message: '仓库分支在提交期间被别处更新（409）：为避免覆盖他人提交已中止，请刷新后重试。', hint: '' };
+      if (/empty/i.test(raw)) {
+        return {
+          status,
+          message: '数据仓库为空（409 Git Repository is empty）：仓库从没有过提交，Git 数据库尚未建立。平台会在本次上传时自动初始化，通常无需你手动处理。',
+          hint: '若反复出现，请核对数据仓库所有者 / 名称是否填对；也可先到仓库新建一个 README 完成初始化。'
+        };
+      }
+      return {
+        status,
+        message: '分支在提交期间被别处更新（409 非快进）：为避免覆盖他人提交，平台会自动重读分支并重做一次提交。',
+        hint: '若仍失败请刷新页面重试；多人或同一账号多标签页同时上传时更易触发。'
+      };
     }
     if (status === 422) {
       return { status, message: `GitHub 拒绝了本次请求（422）：${raw}`, hint: '常见于提交内容为空、文件路径非法、分支名非法或文件超过 100MB。' };
@@ -57,6 +68,18 @@
       return { status, message: `GitHub 服务暂时不可用（${status}），请稍后重试。`, hint: raw };
     }
     return { status, message: `GitHub 接口错误：${raw}`, hint: '' };
+  }
+
+  /**
+   * 判断一个 409 是否由「空仓库」引起。
+   * 依据：GitHub 官方说明，Git 仓库为空或不可用时，Git Database 系接口（blobs / trees / commits / refs）
+   * 一律返回 409，body 形如 {"message":"Git Repository is empty."}。这种情况必须改用 Contents API 建首个提交来初始化仓库。
+   * 纯函数，不发起请求，便于离线单元测试。
+   */
+  function isEmptyRepoError(err) {
+    if (!err || err.status !== 409) return false;
+    const raw = (err.body && err.body.message) || err.message || '';
+    return /empty/i.test(String(raw));
   }
 
   class GithubStore {
@@ -176,10 +199,36 @@
     }
 
     /**
-     * 原子提交一批文件。files: [{ path, contentBase64 }]；deletePaths 中的文件将从树中移除。
-     * 返回 { commitSha, treeSha }。
+     * 空仓库初始化：空仓库下 Git Database 接口一律 409，无法直接建 blob/tree/commit。
+     * 按官方指引改用 Contents API 写入首个文件（产生初始提交），从而建立 Git 数据库与默认分支引用；
+     * 若目标分支不是仓库的默认分支，再以默认分支最新提交为起点补建目标分支引用。
      */
-    async commitFiles(files, deletePaths, message) {
+    async initializeEmptyRepo(message) {
+      const dir = this.cfg.materialsDir || 'thesis-materials';
+      const initPath = `${dir}/README.md`;
+      const text = '# 论文材料仓库\n\n本目录由论文材料版本管理平台自动维护，请勿手动改动其中的文件。\n';
+      const contentBase64 = PVM.bytesToBase64(new TextEncoder().encode(text));
+      await this._request('PUT', `${this.base}/contents/${initPath}`, {
+        message: message || '初始化仓库（建立 Git 数据库）',
+        content: contentBase64
+      });
+      // 目标分支不是默认分支时，默认分支上已有初始提交，按其 SHA 补建目标分支引用。
+      let head = await this.getBranchHead();
+      if (!head) {
+        const repo = await this.getRepo();
+        const defBranch = repo.defaultBranch || 'main';
+        const ref = await this._request('GET', `${this.base}/git/ref/heads/${encodeURIComponent(defBranch)}`);
+        await this._request('POST', `${this.base}/git/refs`, {
+          ref: `refs/heads/${this.cfg.branch}`,
+          sha: ref.object.sha
+        });
+        head = ref.object.sha;
+      }
+      return head;
+    }
+
+    /** 单次提交尝试：blobs → tree → commit → 更新分支引用。 */
+    async _commitOnce(files, deletePaths, message) {
       const headSha = await this.getBranchHead();
       const existed = Boolean(headSha);
       const baseTreeSha = headSha ? (await this.getCommit(headSha)).tree.sha : undefined;
@@ -196,6 +245,24 @@
       const commit = await this.createCommit(message, treeSha, existed ? [headSha] : []);
       await this.pointBranch(commit.sha, existed);
       return { commitSha: commit.sha, treeSha: commit.tree };
+    }
+
+    /**
+     * 原子提交一批文件。files: [{ path, contentBase64 }]；deletePaths 中的文件将从树中移除。
+     * 遇到 409 自动处理：空仓库先初始化后重做；非快进则重读分支后重做一次（不会丢弃你的内容）。
+     * 返回 { commitSha, treeSha }。
+     */
+    async commitFiles(files, deletePaths, message) {
+      try {
+        return await this._commitOnce(files, deletePaths, message);
+      } catch (e) {
+        if (e.status !== 409) throw e;
+        if (isEmptyRepoError(e)) {
+          await this.initializeEmptyRepo(message);
+        }
+        // 空仓库初始化完成或分支被别处更新，都重读分支后重做一次。
+        return await this._commitOnce(files, deletePaths, message);
+      }
     }
 
     /** 读取某个路径当前的 blob SHA；不存在返回 null。 */
@@ -236,6 +303,7 @@
 
   PVM.GithubStore = GithubStore;
   PVM.describeGithubError = describeGithubError;
+  PVM.isEmptyRepoError = isEmptyRepoError;
   PVM.NETWORK_ERROR_MESSAGE = NETWORK_ERROR_MESSAGE;
-  if (typeof module !== 'undefined' && module.exports) module.exports = { GithubStore, describeGithubError };
+  if (typeof module !== 'undefined' && module.exports) module.exports = { GithubStore, describeGithubError, isEmptyRepoError };
 })(typeof window !== 'undefined' ? window : globalThis);

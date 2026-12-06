@@ -270,7 +270,7 @@
           const head = await store.getBranchHead();
           rows.push(head
             ? { ok: true, label: '分支', detail: `分支 ${cfg.branch} 可用（最新提交 ${String(head).slice(0, 7)}）` }
-            : { ok: true, label: '分支', detail: `分支 ${cfg.branch} 尚未创建，首次上传材料后自动建立` });
+            : { ok: true, label: '分支', detail: `分支 ${cfg.branch} 尚未创建（仓库可能还是空的，首次上传材料时平台会自动初始化）` });
         } catch (e) {
           rows.push({ ok: false, label: '分支', detail: e.message + (e.hint ? `（${e.hint}）` : '') });
         }

@@ -452,3 +452,83 @@ test('连接检测：仓库不可访问时抛出带状态码与「连接」指�
     });
   } finally { delete window.fetch; }
 });
+
+test('GitHub 错误映射：409 区分「空仓库」与「非快进」，都说明平台会自动处理', () => {
+  const describe = PVM.describeGithubError;
+  const empty = describe(409, 'Git Repository is empty.', {});
+  assert.equal(empty.status, 409);
+  assert.match(empty.message, /409/);
+  assert.match(empty.message, /为空/);
+  assert.match(empty.message, /自动初始化/);
+  const ff = describe(409, 'Update is not a fast forward', {});
+  assert.equal(ff.status, 409);
+  assert.match(ff.message, /409/);
+  assert.match(ff.message, /非快进/);
+  assert.match(ff.message, /自动/);
+});
+
+test('isEmptyRepoError：仅把「空仓库」类 409 判为空仓库', () => {
+  const isEmptyRepoError = PVM.isEmptyRepoError;
+  assert.equal(typeof isEmptyRepoError, 'function');
+  const e1 = new Error('x'); e1.status = 409; e1.body = { message: 'Git Repository is empty.' };
+  assert.equal(isEmptyRepoError(e1), true);
+  const e2 = new Error('x'); e2.status = 409; e2.body = { message: 'Update is not a fast forward' };
+  assert.equal(isEmptyRepoError(e2), false);
+  const e3 = new Error('x'); e3.status = 404; e3.body = { message: 'Git Repository is empty.' };
+  assert.equal(isEmptyRepoError(e3), false);
+  assert.equal(isEmptyRepoError(null), false);
+});
+
+test('空仓库上传：409 触发 Contents API 初始化后自动重做，提交成功', async () => {
+  let initialized = false;
+  const calls = [];
+  window.fetch = async (url, opts) => {
+    const u = String(url); const m = (opts && opts.method) || 'GET';
+    calls.push(`${m} ${u.replace('https://api.github.com', '')}`);
+    const ok = b => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify(b || {}) });
+    const empty409 = () => ({ ok: false, status: 409, headers: { get: () => null }, text: async () => JSON.stringify({ message: 'Git Repository is empty.' }) });
+    if (!initialized) {
+      if (m === 'PUT' && /\/contents\//.test(u)) { initialized = true; return ok({ content: { sha: 'initblob' }, commit: { sha: 'initcommit' } }); }
+      return empty409();
+    }
+    if (m === 'GET' && /\/git\/ref\/heads\/main$/.test(u)) return ok({ object: { sha: 'initcommit' } });
+    if (m === 'GET' && /\/git\/commits\/initcommit$/.test(u)) return ok({ tree: { sha: 't0' } });
+    if (m === 'POST' && /\/git\/blobs$/.test(u)) return ok({ sha: 'b1' });
+    if (m === 'POST' && /\/git\/trees$/.test(u)) return ok({ sha: 't1' });
+    if (m === 'POST' && /\/git\/commits$/.test(u)) return ok({ sha: 'c1', tree: { sha: 't1' } });
+    return ok({});
+  };
+  try {
+    const store = new PVM.GithubStore({ owner: 'me', repo: 'brand-new', branch: 'main', materialsDir: 'thesis-materials', githubToken: 't' });
+    const res = await store.commitFiles([{ path: 'thesis-materials/meta.json', contentBase64: 'e30=' }], [], '首次提交');
+    assert.equal(res.commitSha, 'c1');
+    assert.ok(calls.some(c => c.startsWith('PUT') && /contents/.test(c)), '应改用 Contents API 初始化空仓库');
+    assert.ok(calls.filter(c => c.startsWith('POST') && /git\/commits/.test(c)).length >= 1, '初始化后应重做一次提交');
+  } finally { delete window.fetch; }
+});
+
+test('非快进 409：重读分支后自动重做一次，不丢弃本次内容', async () => {
+  let patchCount = 0;
+  window.fetch = async (url, opts) => {
+    const u = String(url); const m = (opts && opts.method) || 'GET';
+    const ok = b => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify(b || {}) });
+    if (m === 'GET' && /\/git\/ref\/heads\/main$/.test(u)) return ok({ object: { sha: patchCount === 0 ? 'h1' : 'h2' } });
+    if (m === 'GET' && /\/git\/commits\/h1$/.test(u)) return ok({ tree: { sha: 't0' } });
+    if (m === 'GET' && /\/git\/commits\/h2$/.test(u)) return ok({ tree: { sha: 't1' } });
+    if (m === 'POST' && /\/git\/blobs$/.test(u)) return ok({ sha: 'b1' });
+    if (m === 'POST' && /\/git\/trees$/.test(u)) return ok({ sha: 'tnew' });
+    if (m === 'POST' && /\/git\/commits$/.test(u)) return ok({ sha: patchCount === 0 ? 'c1' : 'c2', tree: { sha: 'tnew' } });
+    if (m === 'PATCH' && /\/git\/refs\/heads\/main$/.test(u)) {
+      patchCount++;
+      if (patchCount === 1) return { ok: false, status: 409, headers: { get: () => null }, text: async () => JSON.stringify({ message: 'Update is not a fast forward' }) };
+      return ok({});
+    }
+    return ok({});
+  };
+  try {
+    const store = new PVM.GithubStore({ owner: 'me', repo: 'data', branch: 'main', materialsDir: 'thesis-materials', githubToken: 't' });
+    const res = await store.commitFiles([{ path: 'thesis-materials/meta.json', contentBase64: 'e30=' }], [], '提交');
+    assert.equal(res.commitSha, 'c2');
+    assert.equal(patchCount, 2, 'PATCH 应尝试两次');
+  } finally { delete window.fetch; }
+});
