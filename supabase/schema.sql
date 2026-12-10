@@ -7,6 +7,8 @@
 --   pvm_materials 材料袋 9 项材料的当前状态（最新版本、页数、校验值）
 --   pvm_extras    其他材料（自定义条目）的当前状态
 --   pvm_versions  每个历史版本的元数据（SHA-1、GitHub blob SHA、commit、备注）
+--                 版本号按「版本轨」独立计数：track 为 word / pdf / other，
+--                 同一材料的 Word v1 与 PDF v1 可并存，唯一键为 (slug, track, version_no)
 --   Storage 桶    thesis-backups（私有），存放材料与自定义材料文件本体的云端备份
 --
 -- 密钥兼容：
@@ -80,6 +82,9 @@ create table if not exists public.pvm_materials (
 );
 -- 兼容旧项目：补齐可能缺失的列
 alter table public.pvm_materials add column if not exists current_github_path text;
+-- 当前版本所处的版本轨（word / pdf / other）：本表的 current_* 只记「最近上传的那一条」，
+-- 各轨的当前版本明细以 pvm_versions.track 为准。
+alter table public.pvm_materials add column if not exists current_track text;
 alter table public.pvm_materials enable row level security;
 
 drop policy if exists "pvm_materials_select" on public.pvm_materials;
@@ -114,6 +119,8 @@ create table if not exists public.pvm_extras (
   created_at           timestamptz,
   updated_at           timestamptz
 );
+-- 版本轨：与材料一致，同一其他材料下 Word / PDF / 其他格式各自独立编号
+alter table public.pvm_extras add column if not exists current_track text;
 alter table public.pvm_extras enable row level security;
 
 drop policy if exists "pvm_extras_select" on public.pvm_extras;
@@ -145,12 +152,20 @@ create table if not exists public.pvm_versions (
   commit_sha           text,
   uploaded_at          timestamptz,
   note                 text,
-  updated_at           timestamptz default now(),
-  constraint pvm_versions_uniq unique (slug, version_no)
+  updated_at           timestamptz default now()
 );
 -- 兼容旧项目：补齐 kind 列
 alter table public.pvm_versions add column if not exists kind text not null default 'material';
+-- 版本轨（track）：同一材料/其他条目下，Word / PDF / 其他格式**各自独立编号**，
+-- 因此占用唯一性的口径是 (slug, track, version_no)——Word v1 与 PDF v1 可并存。
+alter table public.pvm_versions add column if not exists track text not null default 'other';
+-- 旧口径只认 (slug, version_no)，会挡住“同号不同轨”的版本，升级时替换掉（可重复执行）
+alter table public.pvm_versions drop constraint if exists pvm_versions_uniq;
+create unique index if not exists pvm_versions_uniq on public.pvm_versions (slug, track, version_no);
+alter table public.pvm_versions drop constraint if exists pvm_versions_track_chk;
+alter table public.pvm_versions add constraint pvm_versions_track_chk check (track in ('word', 'pdf', 'other'));
 create index if not exists idx_pvm_versions_slug on public.pvm_versions (slug, version_no desc);
+create index if not exists idx_pvm_versions_track on public.pvm_versions (slug, track, version_no desc);
 create index if not exists idx_pvm_versions_kind on public.pvm_versions (kind);
 alter table public.pvm_versions enable row level security;
 

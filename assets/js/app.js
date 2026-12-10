@@ -19,6 +19,9 @@
     runtimeConfigFields, isPublicBuild,
     getLocalConfig, saveLocalConfig, clearLocalConfig, hasLocalConfig, localConfigFields,
     currentPath, historyPath, metaPath, extraSlug, newExtraId, groupVersionsByName,
+    FORMAT_TRACKS, TRACK_LABELS, TRACK_HINTS, formatOf, normalizeTrack, trackLabel,
+    trackOfVersion, tagVersion, emptyTracks, normalizeTracks, nonEmptyTracks,
+    allVersionsOf, latestOf, nextVersionOf, findVersionOf,
     bytesToBase64, readFileBytes, sha1Hex, gitBlobSha, shortSha, bytesEqual,
     formatBytes, formatDate, todayStr, escapeHtml, triggerDownload,
     GithubStore, SupaStore, SUPA_TABLES
@@ -46,10 +49,10 @@
     MATERIALS.forEach(m => {
       materials[m.slug] = {
         slug: m.slug, code: m.code, name: m.name, required: m.required,
-        currentVersion: 0, pages: null, current: null, versions: []
+        pages: null, tracks: emptyTracks()
       };
     });
-    return { schema: 2, updatedAt: null, profile: {}, materials, extras: {} };
+    return { schema: 3, updatedAt: null, profile: {}, materials, extras: {} };
   }
 
   // ------------------------------------------------------------- 基础 DOM 工具
@@ -115,9 +118,9 @@
         if (got && typeof got === 'object') {
           base.materials[m.slug] = Object.assign(base.materials[m.slug], {
             pages: got.pages ?? null,
-            currentVersion: got.currentVersion || 0,
-            current: got.current || null,
-            versions: Array.isArray(got.versions) ? got.versions : []
+            // 版本数据统一归一化成「版本轨」：旧版扁平的 versions/current/currentVersion
+            // 会按各版本的文件扩展名自动拆入 Word / PDF / 其他格式轨（schema 1/2 → 3）。
+            tracks: normalizeTracks(got)
           });
         }
       });
@@ -130,10 +133,8 @@
           name: x.name || '未命名材料',
           category: x.category || '',
           note: x.note || '',
-          currentVersion: x.currentVersion || 0,
           pages: x.pages ?? null,
-          current: x.current || null,
-          versions: Array.isArray(x.versions) ? x.versions : [],
+          tracks: normalizeTracks(x),
           createdAt: x.createdAt || null
         };
       });
@@ -439,25 +440,55 @@
     return out.filter(Boolean);
   }
 
+  /**
+   * 卡片正文：按版本轨逐行展示条目内每个格式的当前文件。
+   * Word 与 PDF 各有独立的版本号、独立的当前文件与独立历史，因此不再只显示“一个最新版本”。
+   * @param {object} rec 条目记录（含 tracks）
+   */
+  function trackRowsHtml(rec) {
+    const tracks = nonEmptyTracks(rec);
+    if (!tracks.length) return '';
+    return '<div class="track-list">' + tracks.map(t => {
+      const cur = t.current || t.versions[t.versions.length - 1] || null;
+      const name = cur ? cur.fileName : '（无文件记录）';
+      const commitUrl = cur && cur.commitSha
+        ? ` · <a href="https://github.com/${state.cfg.owner}/${state.cfg.repo}/commit/${cur.commitSha}" target="_blank" rel="noopener">commit ${shortSha(cur.commitSha)}</a>`
+        : '';
+      return `<div class="track-row">
+        <span class="track-badge track-${t.track}">${escapeHtml(t.label)}</span>
+        <div class="track-main">
+          <div class="mat-file" title="${escapeHtml(name)}">📄 ${escapeHtml(name)}</div>
+          <div class="track-sub"><b>v${t.currentVersion}</b> · ${cur ? formatBytes(cur.size) : '—'} · ${cur ? formatDate(cur.uploadedAt) : '—'}${cur && cur.sha1 ? ` · <code title="${escapeHtml(cur.sha1)}">${shortSha(cur.sha1)}</code>` : ''}${commitUrl}</div>
+        </div>
+        <span class="track-acts">
+          <button type="button" class="btn btn-mini" data-act="download" data-track="${t.track}" ${cur ? '' : 'disabled'}>下载</button>
+          <button type="button" class="btn btn-mini" data-act="upload" data-track="${t.track}">＋新版本</button>
+        </span>
+      </div>`;
+    }).join('') + '</div>';
+  }
+
   // ------------------------------------------------------------- 上传新版本
-  function openUploadDialog(kind, key) {
+  function openUploadDialog(kind, key, presetTrack) {
     if (!state.gh) { toast('尚未连接数据仓库：请点右上角「连接」填写 GitHub 令牌（只保存在本机）', 'error'); return; }
     const entry = entryOf(kind, key);
     if (!entry) return;
-    const next = entry.rec.currentVersion + 1;
+    const rec = entry.rec;
+    const preset = normalizeTrack(presetTrack);
     const dlg = $('#dialog');
     dlg.className = 'dlg';
     dlg.innerHTML = `
       <form method="dialog" class="dlg-body" id="upload-form">
         <h3>上传新版本 · ${escapeHtml(entry.name)}</h3>
-        <p class="dlg-sub">${kind === 'extra' ? '其他材料' : entry.code} · 即将生成 <b>v${next}</b>${entry.rec.currentVersion ? `（当前 v${entry.rec.currentVersion}）` : '（首个版本）'}</p>
+        <p class="dlg-sub">${kind === 'extra' ? '其他材料' : entry.code} · 文件按扩展名自动归入<b>版本轨</b>：Word 与 PDF 各自独立编号、独立历史。</p>
         <label class="field">
           <span>选择文件（Word / PDF / 图片 / 压缩包均可，单文件 ≤ 100MB）</span>
           <input type="file" id="up-file" required>
         </label>
+        <p class="dlg-hint" id="up-track"></p>
         <label class="field">
           <span>页数（对应材料袋“页数”列，可留空）</span>
-          <input type="number" id="up-pages" min="0" step="1" placeholder="例如 12" value="${entry.rec.pages ?? ''}">
+          <input type="number" id="up-pages" min="0" step="1" placeholder="例如 12" value="${rec.pages ?? ''}">
         </label>
         <label class="field">
           <span>版本备注（修改说明，可留空）</span>
@@ -470,6 +501,28 @@
         </div>
       </form>`;
     dlg.showModal();
+    /** 依当前所选文件实时提示：归入哪条版本轨、该轨下一个版本号是多少。 */
+    const updateTrack = () => {
+      const box = $('#up-track');
+      if (!box) return;
+      const input = $('#up-file');
+      const file = input && input.files && input.files[0];
+      if (!file) {
+        box.innerHTML = preset
+          ? `将从 <span class="track-badge track-${preset}">${trackLabel(preset)}</span> 版本轨继续（该轨当前 v${(rec.tracks[preset] && rec.tracks[preset].currentVersion) || 0}）；` +
+            `归轨规则：<b>Word</b>（.doc/.docx）与 <b>PDF</b>（.pdf）各自独立版本，其余格式归入「其他格式」轨。`
+          : `归轨规则：<b>Word</b>（.doc/.docx）与 <b>PDF</b>（.pdf）各自独立版本，其余格式归入「其他格式」轨。`;
+        return;
+      }
+      const track = formatOf(file.name);
+      const tr = rec.tracks[track] || { currentVersion: 0 };
+      box.innerHTML = `将提交到 <span class="track-badge track-${track}">${trackLabel(track)}</span> 版本轨：`
+        + (tr.currentVersion ? `当前 v${tr.currentVersion} → <b>v${tr.currentVersion + 1}</b>` : '首版 <b>v1</b>')
+        + '（该轨独立编号，不影响其他格式的版本）';
+    };
+    updateTrack();
+    const fi = $('#up-file');
+    if (fi) fi.onchange = updateTrack;
     $('#up-cancel').onclick = () => dlg.close();
     $('#upload-form').onsubmit = e => { e.preventDefault(); doUpload(kind, key); };
   }
@@ -482,7 +535,10 @@
 
     const entry = entryOf(kind, key);
     const rec = entry.rec;
-    const versionNo = rec.currentVersion + 1;
+    // 版本号按「版本轨」独立计数：Word 与 PDF 各有自己的序列，互不影响。
+    const track = formatOf(file.name);
+    const tr = rec.tracks[track] || (rec.tracks[track] = { track, currentVersion: 0, current: null, versions: [] });
+    const versionNo = (tr.currentVersion || 0) + 1;
     const pagesVal = $('#up-pages').value.trim();
     const note = $('#up-note').value.trim();
     const btn = $('#up-ok');
@@ -501,6 +557,7 @@
       const hPath = historyPath(state.cfg, slug, versionNo, sha7, file.name);
 
       const record = {
+        track,
         versionNo,
         fileName: file.name,
         size: file.size,
@@ -508,16 +565,17 @@
         gitBlobSha: gsha,
         currentPath: cPath,
         historyPath: hPath,
-        storagePath: state.supa ? state.supa.storagePath(slug, versionNo, sha7, file.name) : null,
+        storagePath: state.supa ? state.supa.storagePath(slug, versionNo, sha7, file.name, track) : null,
         commitSha: null,
         uploadedAt: new Date().toISOString(),
         note
       };
 
       rec.pages = pagesVal ? Number(pagesVal) : rec.pages;
-      rec.currentVersion = versionNo;
-      rec.current = record;
-      rec.versions.push(record);
+      rec.currentTrack = track;
+      tr.currentVersion = versionNo;
+      tr.current = record;
+      tr.versions.push(record);
       state.meta.updatedAt = record.uploadedAt;
       const metaBase64 = bytesToBase64(new TextEncoder().encode(JSON.stringify(state.meta, null, 2)));
       const fileBase64 = bytesToBase64(bytes);
@@ -531,7 +589,7 @@
           { path: metaPath(state.cfg), contentBase64: metaBase64 }
         ],
         [],
-        `${prefix} 上传 v${versionNo}：${file.name}${note ? `（${note}）` : ''}`
+        `${prefix} 上传 ${trackLabel(track)} v${versionNo}：${file.name}${note ? `（${note}）` : ''}`
       );
       record.commitSha = res.commitSha;
       record.commitUrl = `https://github.com/${state.cfg.owner}/${state.cfg.repo}/commit/${res.commitSha}`;
@@ -540,13 +598,13 @@
       // 后续 Supabase 元数据与云端备份只作辅助同步，不再让窗口一直挂着等待。
       setStatus('③/③ 已提交，正在关闭…');
       closeDialog();
-      toast(`${entry.name} v${versionNo} 已提交（commit ${shortSha(res.commitSha)}）`, 'ok');
+      toast(`${entry.name} · ${trackLabel(track)} v${versionNo} 已提交（commit ${shortSha(res.commitSha)}）`, 'ok');
       renderAll();
 
       if (state.supa) {
         try {
           const common = {
-            current_version: versionNo, pages: rec.pages,
+            current_track: track, current_version: versionNo, pages: rec.pages,
             current_sha1: sha1, current_git_blob_sha: gsha,
             current_file_name: file.name, current_size: file.size,
             current_github_path: cPath,
@@ -561,7 +619,7 @@
           }
           await state.supa.addVersion({
             kind: kind === 'extra' ? 'extra' : 'material',
-            slug, version_no: versionNo, file_name: file.name, size: file.size,
+            slug, track, version_no: versionNo, file_name: file.name, size: file.size,
             sha1, git_blob_sha: gsha,
             github_current_path: cPath, github_history_path: hPath,
             storage_path: record.storagePath,
@@ -570,7 +628,7 @@
           if (state.cfg.enableStorageBackup) {
             await state.supa.storageUpload(record.storagePath, bytes, file.type || 'application/octet-stream');
           }
-          toast('Supabase 元数据与云端备份已同步', 'ok');
+          toast(state.cfg.enableStorageBackup ? 'Supabase 元数据与云端备份已同步' : 'Supabase 元数据已同步（当前未开启云端文件备份）', 'ok');
         } catch (se) {
           toast(`GitHub 版本已提交，但 Supabase 同步失败：${se.message} 可稍后在“版本与校验”页补同步。`, 'error');
         }
@@ -584,14 +642,25 @@
   }
 
   // ------------------------------------------------------------- 下载
-  async function downloadVersion(kind, key, versionNo) {
+  /**
+   * 下载某个版本；版本轨内的版本号互相独立，故必须带 track 定位。
+   * @param {string} kind 'material' | 'extra'
+   * @param {string} key  材料 slug 或自定义材料 id
+   * @param {string} track 'word' | 'pdf' | 'other'
+   * @param {number} [versionNo] 缺省时取该轨当前版本
+   */
+  async function downloadVersion(kind, key, track, versionNo) {
     const entry = entryOf(kind, key);
     if (!entry) { toast('找不到该条目', 'error'); return; }
-    const rec = entry.rec.versions.find(v => v.versionNo === versionNo) || entry.rec.current;
+    const tk = normalizeTrack(track) || 'other'; // 传入非法轨名时兜底到「其他格式」
+    const tr = entry.rec.tracks[tk];
+    if (!tr) { toast('找不到该版本轨', 'error'); return; }
+    const no = Number(versionNo) || tr.currentVersion;
+    const rec = tr.versions.find(v => v.versionNo === no) || tr.current;
     if (!rec) { toast('找不到该版本记录', 'error'); return; }
-    setLoading(true, `正在下载 ${rec.fileName}（v${versionNo}）…`);
+    setLoading(true, `正在下载 ${rec.fileName}（${trackLabel(tk)} v${no}）…`);
     try {
-      const candidates = versionNo === entry.rec.currentVersion
+      const candidates = no === tr.currentVersion
         ? [rec.currentPath, rec.historyPath]
         : [rec.historyPath, rec.currentPath];
       let bytes = null;
@@ -632,31 +701,41 @@
   function openHistoryDialog(kind, key, focusFileName) {
     const entry = entryOf(kind, key);
     if (!entry) { toast('找不到该条目', 'error'); return; }
-    const versions = entry.rec.versions || [];
+    const versions = allVersionsOf(entry.rec);
     if (!versions.length) { toast(`“${entry.name}”还没有任何版本，先上传首版`, 'error'); return; }
 
-    const groups = groupVersionsByName(versions);
     const codeLabel = kind === 'extra' ? '其他材料' : `${entry.code} ${entry.name}`;
 
-    const groupHtml = groups.map(g => {
-      const focus = focusFileName && g.fileName === focusFileName;
-      const rows = g.versions.map(v => {
-        const isCurrent = v.versionNo === entry.rec.currentVersion;
-        return `<div class="hist-row">
-          <span class="ver-pill">v${v.versionNo}</span>
-          <span class="hist-badge${isCurrent ? '' : ' hist-badge-old'}">${isCurrent ? '当前版本' : '历史版本'}</span>
-          <span class="hist-time">${formatDate(v.uploadedAt)}</span>
-          <span class="hist-size">${formatBytes(v.size)}</span>
-          <code class="hist-sha" title="${escapeHtml(v.sha1 || '')}">${shortSha(v.sha1 || '')}</code>
-          ${v.commitSha ? `<a class="hist-commit" href="https://github.com/${state.cfg.owner}/${state.cfg.repo}/commit/${v.commitSha}" target="_blank" rel="noopener" title="查看该次提交">commit ${shortSha(v.commitSha)}</a>` : ''}
-          ${v.note ? `<span class="hist-note" title="${escapeHtml(v.note)}">${escapeHtml(v.note)}</span>` : ''}
-          <button type="button" class="btn btn-mini hist-dl" data-v="${v.versionNo}">${isCurrent ? '下载' : '下载旧版'}</button>
-        </div>`;
+    // 按「版本轨」分区，区内再按同名文件分组：Word 与 PDF 的 v1 / v2 各自成列，不会混在一起。
+    const trackHtml = nonEmptyTracks(entry.rec).map(t => {
+      const groups = groupVersionsByName(t.versions);
+      const rows = groups.map(g => {
+        const focus = focusFileName && g.fileName === focusFileName;
+        const inner = g.versions.map(v => {
+          const isCurrent = v.versionNo === t.currentVersion;
+          return `<div class="hist-row">
+            <span class="ver-pill">v${v.versionNo}</span>
+            <span class="hist-badge${isCurrent ? '' : ' hist-badge-old'}">${isCurrent ? '当前版本' : '历史版本'}</span>
+            <span class="hist-time">${formatDate(v.uploadedAt)}</span>
+            <span class="hist-size">${formatBytes(v.size)}</span>
+            <code class="hist-sha" title="${escapeHtml(v.sha1 || '')}">${shortSha(v.sha1 || '')}</code>
+            ${v.commitSha ? `<a class="hist-commit" href="https://github.com/${state.cfg.owner}/${state.cfg.repo}/commit/${v.commitSha}" target="_blank" rel="noopener" title="查看该次提交">commit ${shortSha(v.commitSha)}</a>` : ''}
+            ${v.note ? `<span class="hist-note" title="${escapeHtml(v.note)}">${escapeHtml(v.note)}</span>` : ''}
+            <button type="button" class="btn btn-mini hist-dl" data-track="${t.track}" data-v="${v.versionNo}">${isCurrent ? '下载' : '下载旧版'}</button>
+          </div>`;
+        }).join('');
+        return `<section class="hist-group${focus ? ' hist-focus' : ''}">
+          <div class="hist-group-head">
+            <span class="hist-file" title="${escapeHtml(g.fileName)}">📄 ${escapeHtml(g.fileName)}</span>
+            <span class="hist-count">共 ${g.count} 个版本</span>
+          </div>
+          ${inner}
+        </section>`;
       }).join('');
-      return `<section class="hist-group${focus ? ' hist-focus' : ''}">
-        <div class="hist-group-head">
-          <span class="hist-file" title="${escapeHtml(g.fileName)}">📄 ${escapeHtml(g.fileName)}</span>
-          <span class="hist-count">共 ${g.count} 个版本</span>
+      return `<section class="hist-track">
+        <div class="hist-track-head">
+          <span class="track-badge track-${t.track}">${escapeHtml(t.label)}</span>
+          <span class="hist-track-info">当前 v${t.currentVersion} · 共 ${t.versions.length} 个版本（与其它格式轨独立编号）</span>
         </div>
         ${rows}
       </section>`;
@@ -667,14 +746,14 @@
     dlg.innerHTML = `
       <div class="dlg-body">
         <h3>历史版本 · ${escapeHtml(entry.name)}</h3>
-        <p class="dlg-sub">${escapeHtml(codeLabel)} · 共 ${versions.length} 个版本，按<b>同名文件</b>分组；历史文件永久保存在仓库 history 目录，可逐个下载旧版本。</p>
-        <div class="hist-body">${groupHtml}</div>
+        <p class="dlg-sub">${escapeHtml(codeLabel)} · 共 ${versions.length} 个版本 · 共 ${nonEmptyTracks(entry.rec).length} 条版本轨；<b>Word 与 PDF 各自独立编号、独立历史</b>，可逐个下载旧版本。</p>
+        <div class="hist-body">${trackHtml}</div>
         <div class="dlg-actions"><button type="button" class="btn" id="hist-close">关闭</button></div>
       </div>`;
     dlg.showModal();
     $('#hist-close').onclick = () => dlg.close();
     $$('button[data-v]', dlg).forEach(b => {
-      b.onclick = () => downloadVersion(kind, key, Number(b.dataset.v));
+      b.onclick = () => downloadVersion(kind, key, b.dataset.track, Number(b.dataset.v));
     });
   }
 
@@ -757,7 +836,7 @@
     const id = newExtraId();
     const now = new Date().toISOString();
     state.meta.extras[id] = {
-      id, name, category, note, currentVersion: 0, pages: null, current: null, versions: [], createdAt: now
+      id, name, category, note, pages: null, tracks: emptyTracks(), createdAt: now
     };
     setLoading(true, '正在创建其他材料…');
     try {
@@ -827,7 +906,7 @@
     try {
       const slug = extraSlug(id);
       const paths = [];
-      x.versions.forEach(v => {
+      allVersionsOf(x).forEach(v => {
         if (v.historyPath) paths.push(v.historyPath);
         if (v.currentPath) paths.push(v.currentPath);
         if (v.cleanCurrentPath) paths.push(v.cleanCurrentPath);
@@ -872,13 +951,15 @@
         try { supaVersions = await state.supa.listVersions(); }
         catch (e) { results.push({ level: 'cloud', name: 'Supabase 版本表读取失败', ok: false, detail: e.message }); }
       }
+      // Supabase 版本表的唯一键是 (slug, track, version_no)：同一材料的 Word v1 与 PDF v1 是两条独立记录。
       const supaMap = {};
-      (supaVersions || []).forEach(r => { supaMap[`${r.slug}#${r.version_no}`] = r; });
+      (supaVersions || []).forEach(r => { supaMap[`${r.slug}#${normalizeTrack(r.track) || 'other'}#${r.version_no}`] = r; });
 
       for (const entry of allEntries()) {
-        for (const rec of entry.rec.versions) {
-          const key = `${entry.slug}#${rec.versionNo}`;
-          const item = { material: entry.name, code: entry.code, version: rec.versionNo, fileName: rec.fileName, checks: [] };
+        for (const rec of allVersionsOf(entry.rec)) {
+          const track = trackOfVersion(rec);
+          const key = `${entry.slug}#${track}#${rec.versionNo}`;
+          const item = { material: entry.name, code: entry.code, track, trackName: trackLabel(track), version: rec.versionNo, fileName: rec.fileName, checks: [] };
 
           const sv = supaMap[key];
           if (state.supa) {
@@ -896,7 +977,8 @@
           }
 
           if (deep) {
-            const ghPath = rec.versionNo === entry.rec.currentVersion ? rec.currentPath : rec.historyPath;
+            const tr = entry.rec.tracks[track] || { currentVersion: 0 };
+            const ghPath = rec.versionNo === tr.currentVersion ? rec.currentPath : rec.historyPath;
             try {
               const actualBlobSha = treeMap ? (treeMap[ghPath] || treeMap[rec.historyPath] || treeMap[rec.currentPath] || null) : null;
               if (!actualBlobSha) throw new Error('仓库中未找到该版本文件');
@@ -960,7 +1042,8 @@
           `<li class="${c.ok ? 'chk-ok' : 'chk-bad'}"><span class="dot"></span><b>${escapeHtml(c.side)}</b>：${escapeHtml(c.detail)}</li>`).join('');
         const bad = r.checks.some(c => !c.ok);
         return `<div class="verify-item ${bad ? 'verify-bad' : 'verify-ok'}">
-          <div class="verify-head">${bad ? '⚠️' : '✅'} ${escapeHtml(r.code)} ${escapeHtml(r.material)} · v${r.version}
+          <div class="verify-head">${bad ? '⚠️' : '✅'} ${escapeHtml(r.code)} ${escapeHtml(r.material)}
+            <span class="track-badge track-${r.track}">${escapeHtml(r.trackName)}</span> · v${r.version}
             <span class="verify-file">${escapeHtml(r.fileName)}</span></div>
           <ul class="chk-list">${lis}</ul></div>`;
       }
@@ -979,15 +1062,20 @@
       const head = await state.gh.getBranchHead();
       for (const entry of allEntries()) {
         const rec = entry.rec;
-        if (rec.current) {
+        const tracks = nonEmptyTracks(rec);
+        // 条目行（pvm_materials / pvm_extras）只记录「最近一次上传」的轨与版本号作为概览；
+        // 逐轨明细统一由 pvm_versions（含 track 列）承载，Word v1 与 PDF v1 各自独立落库。
+        const last = latestOf(rec);
+        if (last) {
+          const lastTrack = trackOfVersion(last);
           const common = {
-            current_version: rec.currentVersion, pages: rec.pages,
-            current_sha1: rec.current.sha1, current_git_blob_sha: rec.current.gitBlobSha,
-            current_file_name: rec.current.fileName, current_size: rec.current.size,
-            current_github_path: rec.current.currentPath,
-            current_storage_path: rec.current.storagePath,
-            current_commit_sha: rec.current.commitSha,
-            current_uploaded_at: rec.current.uploadedAt
+            current_track: lastTrack, current_version: last.versionNo, pages: rec.pages,
+            current_sha1: last.sha1, current_git_blob_sha: last.gitBlobSha,
+            current_file_name: last.fileName, current_size: last.size,
+            current_github_path: last.currentPath,
+            current_storage_path: last.storagePath,
+            current_commit_sha: last.commitSha,
+            current_uploaded_at: last.uploadedAt
           };
           if (entry.kind === 'extra') {
             await state.supa.upsertExtra(Object.assign({ id: entry.key, name: entry.name, category: rec.category || '', note: rec.note || '', created_at: rec.createdAt }, common));
@@ -995,20 +1083,22 @@
             await state.supa.upsertMaterial(Object.assign({ slug: entry.slug, code: entry.code, name: entry.name, required: entry.required }, common));
           }
         }
-        for (const v of rec.versions) {
-          await state.supa.addVersion({
-            kind: entry.kind === 'extra' ? 'extra' : 'material',
-            slug: entry.slug, version_no: v.versionNo, file_name: v.fileName, size: v.size,
-            sha1: v.sha1, git_blob_sha: v.gitBlobSha,
-            github_current_path: v.currentPath, github_history_path: v.historyPath,
-            storage_path: v.storagePath, commit_sha: v.commitSha,
-            uploaded_at: v.uploadedAt, note: v.note
-          });
-          if (includeFiles && state.cfg.enableStorageBackup && v.storagePath) {
-            const blobSha = await state.gh.findBlobShaByPath(head, v.historyPath);
-            if (blobSha) {
-              const bytes = await state.gh.downloadBlob(blobSha);
-              await state.supa.storageUpload(v.storagePath, bytes, 'application/octet-stream');
+        for (const t of tracks) {
+          for (const v of t.versions) {
+            await state.supa.addVersion({
+              kind: entry.kind === 'extra' ? 'extra' : 'material',
+              slug: entry.slug, track: t.track, version_no: v.versionNo, file_name: v.fileName, size: v.size,
+              sha1: v.sha1, git_blob_sha: v.gitBlobSha,
+              github_current_path: v.currentPath, github_history_path: v.historyPath,
+              storage_path: v.storagePath, commit_sha: v.commitSha,
+              uploaded_at: v.uploadedAt, note: v.note
+            });
+            if (includeFiles && state.cfg.enableStorageBackup && v.storagePath) {
+              const blobSha = await state.gh.findBlobShaByPath(head, v.historyPath);
+              if (blobSha) {
+                const bytes = await state.gh.downloadBlob(blobSha);
+                await state.supa.storageUpload(v.storagePath, bytes, 'application/octet-stream');
+              }
             }
           }
         }
@@ -1027,23 +1117,33 @@
     let uploaded = 0, totalVersions = 0, totalSize = 0;
     MATERIALS.forEach(m => {
       const mat = state.meta.materials[m.slug];
-      if (mat.currentVersion > 0) uploaded++;
-      totalVersions += mat.versions.length;
-      if (mat.current) totalSize += mat.current.size;
+      const vers = allVersionsOf(mat);
+      if (vers.length) uploaded++;
+      totalVersions += vers.length;
+      const latest = latestOf(mat);
+      if (latest) totalSize += latest.size;
     });
     const extras = Object.values(state.meta.extras);
-    extras.forEach(x => { totalVersions += x.versions.length; if (x.current) totalSize += x.current.size; });
+    extras.forEach(x => {
+      const vers = allVersionsOf(x);
+      totalVersions += vers.length;
+      const latest = latestOf(x);
+      if (latest) totalSize += latest.size;
+    });
     return { uploaded, total: MATERIALS.length, totalVersions, totalSize, extraCount: extras.length };
   }
 
   function renderOverview(view) {
     const s = stats();
     const pct = Math.round(s.uploaded / s.total * 100);
-    const requiredMissing = MATERIALS.filter(m => m.required && !state.meta.materials[m.slug].currentVersion);
+    const requiredMissing = MATERIALS.filter(m => m.required && !allVersionsOf(state.meta.materials[m.slug]).length);
     const recent = allEntries()
-      .map(e => e.rec.current ? Object.assign({ entry: e }, e.rec.current) : null)
+      .map(e => {
+        const latest = latestOf(e.rec);
+        return latest ? Object.assign({ entry: e }, latest, { track: trackOfVersion(latest) }) : null;
+      })
       .filter(Boolean)
-      .sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt))
+      .sort((a, b) => Date.parse(b.uploadedAt || '') - Date.parse(a.uploadedAt || ''))
       .slice(0, 6);
 
     const profile = state.meta.profile || {};
@@ -1062,7 +1162,7 @@
         <section class="panel">
           <h3>最近上传</h3>
           ${recent.length ? '<ul class="recent-list">' + recent.map(r => `
-            <li><span class="tag">v${r.versionNo}</span>
+            <li><span class="tag">${escapeHtml(trackLabel(r.track))} v${r.versionNo}</span>
               <div class="recent-main"><b>${escapeHtml(r.entry.name)}</b><span>${escapeHtml(r.fileName)} · ${formatBytes(r.size)}</span></div>
               <time>${formatDate(r.uploadedAt)}</time></li>`).join('') + '</ul>' : '<div class="empty">还没有上传记录。</div>'}
         </section>
@@ -1088,22 +1188,15 @@
     const grid = $('#material-grid', view);
     MATERIALS.forEach(m => {
       const mat = state.meta.materials[m.slug];
-      const cur = mat.current;
+      const versions = allVersionsOf(mat);
       const idAttr = `pages-material-${m.slug}`;
       const card = el(`
-        <article class="mat-card ${cur ? 'has-file' : ''}">
+        <article class="mat-card ${versions.length ? 'has-file' : ''}">
           <header><span class="mat-code">${m.code}</span>${m.required ? '' : '<span class="mat-opt">可选</span>'}
             <h3>${escapeHtml(m.name)}</h3></header>
           <div class="mat-body">
-            ${cur ? `
-              <div class="mat-file" title="${escapeHtml(cur.fileName)}">📄 ${escapeHtml(cur.fileName)}</div>
-              <dl class="mat-meta">
-                <div><dt>最新版本</dt><dd><b>v${mat.currentVersion}</b></dd></div>
-                <div><dt>大小</dt><dd>${formatBytes(cur.size)}</dd></div>
-                <div><dt>更新时间</dt><dd>${formatDate(cur.uploadedAt)}</dd></div>
-                <div><dt>SHA-1</dt><dd><code title="${cur.sha1}">${shortSha(cur.sha1)}</code>${cur.commitSha ? ` · <a href="https://github.com/${state.cfg.owner}/${state.cfg.repo}/commit/${cur.commitSha}" target="_blank" rel="noopener">commit ${shortSha(cur.commitSha)}</a>` : ''}</dd></div>
-              </dl>` : `
-              <div class="mat-empty">尚未归档${m.required ? '（必交）' : '（可选）'}</div>`}
+            ${versions.length ? trackRowsHtml(mat) : `
+              <div class="mat-empty">尚未归档${m.required ? '（必交）' : '（可选）'} · Word 与 PDF 分别独立计版本</div>`}
           </div>
           <footer>
             <label class="pages-inline">页数
@@ -1111,17 +1204,16 @@
               <button type="button" class="btn btn-mini" data-act="pages">保存</button>
             </label>
             <span class="mat-actions">
-              <button type="button" class="btn btn-mini" data-act="history" ${mat.versions.length ? '' : 'disabled'}>历史版本<span class="btn-count">${mat.versions.length}</span></button>
-              <button type="button" class="btn btn-mini" data-act="download" ${cur ? '' : 'disabled'}>下载当前版</button>
-              <button type="button" class="btn btn-primary btn-mini" data-act="upload">${cur ? '上传新版本' : '上传首版'}</button>
+              <button type="button" class="btn btn-mini" data-act="history" ${versions.length ? '' : 'disabled'}>历史版本<span class="btn-count">${versions.length}</span></button>
+              <button type="button" class="btn btn-primary btn-mini" data-act="upload">上传新版本</button>
             </span>
           </footer>
         </article>`);
       $$('button[data-act]', card).forEach(btn => {
         btn.addEventListener('click', () => {
           const act = btn.dataset.act;
-          if (act === 'upload') openUploadDialog('material', m.slug);
-          if (act === 'download') downloadVersion('material', m.slug, mat.currentVersion);
+          if (act === 'upload') openUploadDialog('material', m.slug, btn.dataset.track);
+          if (act === 'download') downloadVersion('material', m.slug, btn.dataset.track);
           if (act === 'history') openHistoryDialog('material', m.slug);
           if (act === 'pages') savePages('material', m.slug);
         });
@@ -1148,36 +1240,28 @@
       return;
     }
     list.forEach(x => {
-      const cur = x.current;
+      const versions = allVersionsOf(x);
       const card = el(`
-        <article class="mat-card ${cur ? 'has-file' : ''}">
+        <article class="mat-card ${versions.length ? 'has-file' : ''}">
           <header><span class="mat-code">其他</span>${x.category ? `<span class="mat-cat">${escapeHtml(x.category)}</span>` : ''}
             <h3>${escapeHtml(x.name)}</h3></header>
           <div class="mat-body">
-            ${cur ? `
-              <div class="mat-file" title="${escapeHtml(cur.fileName)}">📄 ${escapeHtml(cur.fileName)}</div>
-              <dl class="mat-meta">
-                <div><dt>最新版本</dt><dd><b>v${x.currentVersion}</b></dd></div>
-                <div><dt>大小</dt><dd>${formatBytes(cur.size)}</dd></div>
-                <div><dt>更新时间</dt><dd>${formatDate(cur.uploadedAt)}</dd></div>
-                <div><dt>SHA-1</dt><dd><code title="${cur.sha1}">${shortSha(cur.sha1)}</code>${cur.commitSha ? ` · <a href="https://github.com/${state.cfg.owner}/${state.cfg.repo}/commit/${cur.commitSha}" target="_blank" rel="noopener">commit ${shortSha(cur.commitSha)}</a>` : ''}</dd></div>
-              </dl>` : `<div class="mat-empty">尚未上传${x.note ? ` · ${escapeHtml(x.note)}` : ''}</div>`}
+            ${versions.length ? trackRowsHtml(x) : `<div class="mat-empty">尚未上传${x.note ? ` · ${escapeHtml(x.note)}` : ''}</div>`}
           </div>
           <footer>
             <span class="mat-actions">
               <button type="button" class="btn btn-mini" data-act="edit">编辑</button>
               <button type="button" class="btn btn-mini btn-danger-ghost" data-act="delete">删除</button>
-              <button type="button" class="btn btn-mini" data-act="history" ${x.versions.length ? '' : 'disabled'}>历史版本<span class="btn-count">${x.versions.length}</span></button>
-              <button type="button" class="btn btn-mini" data-act="download" ${cur ? '' : 'disabled'}>下载当前版</button>
-              <button type="button" class="btn btn-primary btn-mini" data-act="upload">${cur ? '上传新版本' : '上传首版'}</button>
+              <button type="button" class="btn btn-mini" data-act="history" ${versions.length ? '' : 'disabled'}>历史版本<span class="btn-count">${versions.length}</span></button>
+              <button type="button" class="btn btn-primary btn-mini" data-act="upload">上传新版本</button>
             </span>
           </footer>
         </article>`);
       $$('button[data-act]', card).forEach(btn => {
         btn.addEventListener('click', () => {
           const act = btn.dataset.act;
-          if (act === 'upload') openUploadDialog('extra', x.id);
-          if (act === 'download') downloadVersion('extra', x.id, x.currentVersion);
+          if (act === 'upload') openUploadDialog('extra', x.id, btn.dataset.track);
+          if (act === 'download') downloadVersion('extra', x.id, btn.dataset.track);
           if (act === 'history') openHistoryDialog('extra', x.id);
           if (act === 'edit') openRenameExtraDialog(x.id);
           if (act === 'delete') deleteExtra(x.id);
@@ -1191,13 +1275,13 @@
   function renderVersions(view) {
     const all = [];
     allEntries().forEach(e => {
-      e.rec.versions.forEach(r => all.push(Object.assign({ entry: e }, r)));
+      allVersionsOf(e.rec).forEach(r => all.push(Object.assign({ entry: e }, r, { track: trackOfVersion(r) })));
     });
-    all.sort((a, b) => new Date(b.uploadedAt) - new Date(a.uploadedAt));
+    all.sort((a, b) => Date.parse(b.uploadedAt || '') - Date.parse(a.uploadedAt || ''));
 
     view.innerHTML = `
       <div class="page-head"><h2>版本与校验</h2>
-        <p>所有版本只增不改，历史文件随每次 commit 永久保存在仓库 history 目录；可与 Supabase 元数据 / 备份做交叉校验。</p></div>
+        <p>所有版本只增不改，历史文件随每次 commit 永久保存在仓库 history 目录；Word 与 PDF 各自独立编号，可与 Supabase 元数据 / 备份做交叉校验。</p></div>
       <div class="verify-toolbar">
         <button class="btn" id="btn-verify-quick">元数据校验</button>
         <button class="btn" id="btn-verify-deep">深度校验（下载比对三方文件）</button>
@@ -1209,8 +1293,9 @@
       <section class="panel" style="margin-top:18px">
         <h3>全部版本时间线（${all.length}）</h3>
         ${all.length ? `<div class="table-wrap"><table class="vtable"><thead><tr>
-          <th>版本</th><th>材料</th><th>文件名</th><th>大小</th><th>SHA-1</th><th>commit</th><th>时间</th><th>备注</th><th></th></tr></thead>
+          <th>版本轨</th><th>版本</th><th>材料</th><th>文件名</th><th>大小</th><th>SHA-1</th><th>commit</th><th>时间</th><th>备注</th><th></th></tr></thead>
           <tbody>` + all.map(r => `<tr>
+            <td><span class="track-badge track-${r.track}">${escapeHtml(trackLabel(r.track))}</span></td>
             <td><span class="ver-pill">v${r.versionNo}</span></td>
             <td>${r.entry.kind === 'extra' ? '其他 · ' : r.entry.code + ' '}${escapeHtml(r.entry.name)}</td>
             <td class="cell-file" title="${escapeHtml(r.fileName)}">${escapeHtml(r.fileName)}</td>
@@ -1219,7 +1304,7 @@
             <td>${r.commitSha ? `<a href="https://github.com/${state.cfg.owner}/${state.cfg.repo}/commit/${r.commitSha}" target="_blank" rel="noopener">${shortSha(r.commitSha)}</a>` : '—'}</td>
             <td class="cell-nowrap">${formatDate(r.uploadedAt)}</td>
             <td class="cell-note">${escapeHtml(r.note || '')}</td>
-            <td class="cell-acts"><button class="btn btn-mini" data-dl-kind="${r.entry.kind}" data-dl-key="${escapeHtml(r.entry.key)}" data-v="${r.versionNo}">下载</button>
+            <td class="cell-acts"><button class="btn btn-mini" data-dl-kind="${r.entry.kind}" data-dl-key="${escapeHtml(r.entry.key)}" data-dl-track="${r.track}" data-v="${r.versionNo}">下载</button>
               <button class="btn btn-mini" data-hist-kind="${r.entry.kind}" data-hist-key="${escapeHtml(r.entry.key)}" data-hist-file="${escapeHtml(r.fileName)}">同名历史</button></td>
           </tr>`).join('') + '</tbody></table></div>'
           : '<div class="empty">暂无版本。</div>'}
@@ -1229,7 +1314,7 @@
     $('#btn-verify-deep', view).onclick = () => verifyAll(true);
     $('#btn-sync-meta', view).onclick = () => syncToSupa(false);
     $('#btn-sync-files', view).onclick = () => syncToSupa(true);
-    $$('button[data-dl-kind]', view).forEach(b => b.onclick = () => downloadVersion(b.dataset.dlKind, b.dataset.dlKey, Number(b.dataset.v)));
+    $$('button[data-dl-kind]', view).forEach(b => b.onclick = () => downloadVersion(b.dataset.dlKind, b.dataset.dlKey, b.dataset.dlTrack, Number(b.dataset.v)));
     $$('button[data-hist-kind]', view).forEach(b => b.onclick = () => openHistoryDialog(b.dataset.histKind, b.dataset.histKey, b.dataset.histFile));
   }
 

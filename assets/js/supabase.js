@@ -27,6 +27,10 @@
     versions: 'pvm_versions'
   };
 
+  // 版本轨取值与 config.js 保持一致；此处保留独立兜底，避免脚本加载顺序影响。
+  const TRACK_KEYS = ['word', 'pdf', 'other'];
+  const normalizeTrack = t => (TRACK_KEYS.indexOf(t) >= 0 ? t : 'other');
+
   class SupaStore {
     constructor(cfg) {
       this.cfg = cfg;
@@ -171,8 +175,12 @@
     }
 
     async addVersion(v) {
-      const payload = Object.assign({ kind: 'material' }, v);
-      const { error } = await this.client().from(T.versions).upsert(payload, { onConflict: 'slug,version_no' });
+      // 版本号按「版本轨」独立计数（word / pdf / other），故唯一键是 (slug, track, version_no)；
+      // 同一材料的 Word v1 与 PDF v1 可并存，不会互相覆盖。
+      const payload = Object.assign({ kind: 'material', track: 'other' }, v);
+      if (!payload.track) payload.track = 'other';
+      const { error } = await this.client().from(T.versions)
+        .upsert(payload, { onConflict: 'slug,track,version_no' });
       if (error) throw this.fail('写入版本记录', error);
     }
 
@@ -182,8 +190,9 @@
     }
 
     // ---------------- Storage 文件备份 ----------------
-    storagePath(slug, versionNo, sha7, fileName) {
-      return `${slug}/v${versionNo}_${sha7}__${fileName}`;
+    storagePath(slug, versionNo, sha7, fileName, track) {
+      // 路径带版本轨，保证同一材料的 Word v1 与 PDF v1 备份也不会重名。
+      return `${slug}/${normalizeTrack(track)}/v${versionNo}_${sha7}__${fileName}`;
     }
 
     /** 上传备份；bytes 为 Uint8Array/File/Blob。 */

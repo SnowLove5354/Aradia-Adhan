@@ -372,6 +372,148 @@
     return groups;
   }
 
+  // ------------------------------------------------------------- 版本轨：Word / PDF 各自独立版本
+  /**
+   * 版本轨（track）：同一条目下，**不同文件格式各自独立编号、独立历史**。
+   *   word  —— Word 文档（.doc / .docx / .docm / .rtf / .odt / .wps）
+   *   pdf   —— PDF（.pdf）
+   *   other —— 其他格式（图片、压缩包、表格等）
+   * 例如《毕业论文（设计）》可先有 Word 轨 v1、v2，再有 PDF 轨 v1、v2；两条轨的版本号互不影响。
+   * 仓库路径规则保持不变（current/<文件名> 与 history/v<n>_<短SHA>__<文件名>）：
+   * 文件名自带扩展名，不同轨天然落在不同文件名上，故不会互相覆盖，已部署仓库的历史文件照旧可取回。
+   */
+  const FORMAT_TRACKS = ['word', 'pdf', 'other'];
+  const TRACK_LABELS = { word: 'Word', pdf: 'PDF', other: '其他格式' };
+  const TRACK_EXTENSIONS = {
+    word: ['doc', 'docx', 'docm', 'rtf', 'odt', 'wps'],
+    pdf: ['pdf']
+  };
+  const TRACK_HINTS = {
+    word: 'Word 文档（.doc/.docx）：独立版本号与独立历史',
+    pdf: 'PDF（.pdf）：独立版本号与独立历史',
+    other: '其他格式（图片/压缩包/表格等）：独立版本号与独立历史'
+  };
+
+  /** 文件归属的版本轨，由扩展名决定。 */
+  function formatOf(fileName) {
+    const name = String(fileName == null ? '' : fileName).toLowerCase();
+    const m = name.match(/\.([a-z0-9]+)\s*$/);
+    const ext = m ? m[1] : '';
+    if (TRACK_EXTENSIONS.word.includes(ext)) return 'word';
+    if (TRACK_EXTENSIONS.pdf.includes(ext)) return 'pdf';
+    return 'other';
+  }
+  /** 轨名归一化：非法轨名返回 null。 */
+  function normalizeTrack(track) {
+    return FORMAT_TRACKS.includes(track) ? track : null;
+  }
+  /** 轨的中文短标签。 */
+  function trackLabel(track) {
+    return TRACK_LABELS[normalizeTrack(track) || 'other'];
+  }
+  /** 版本记录归属的轨：优先记录自带 track，其次按文件名推断（兼容旧记录）。 */
+  function trackOfVersion(v) {
+    return normalizeTrack(v && v.track) || formatOf(v && v.fileName);
+  }
+  /** 给版本记录补上 track 字段（返回新对象，不改原对象）。 */
+  function tagVersion(v, fallbackTrack) {
+    const out = Object.assign({}, v || {});
+    out.track = normalizeTrack(out.track) || normalizeTrack(fallbackTrack) || formatOf(out.fileName);
+    return out;
+  }
+  function maxVersionNo(versions) {
+    return (Array.isArray(versions) ? versions : [])
+      .reduce((n, v) => Math.max(n, Number(v && v.versionNo) || 0), 0);
+  }
+  /** 空轨集合：三条轨各为空。 */
+  function emptyTracks() {
+    const out = {};
+    FORMAT_TRACKS.forEach(t => { out[t] = { track: t, currentVersion: 0, current: null, versions: [] }; });
+    return out;
+  }
+  /**
+   * 把条目的版本数据归一化成轨集合。兼容两种历史形态：
+   *   · 已有 tracks（schema 3）：按轨读取，轨内版本按版本号升序；
+   *   · 旧版扁平结构（schema 1/2：一个条目共用一个版本号序列）：按各版本的文件扩展名拆入对应轨。
+   * 纯函数，便于离线单元测试。
+   */
+  function normalizeTracks(raw) {
+    const out = emptyTracks();
+    if (!raw || typeof raw !== 'object') return out;
+    const groups = raw.tracks && typeof raw.tracks === 'object' ? raw.tracks : null;
+    if (groups) {
+      Object.keys(groups).forEach(name => {
+        const g = groups[name];
+        if (!g || typeof g !== 'object') return;
+        const versions = (Array.isArray(g.versions) ? g.versions : []).map(v => tagVersion(v, name));
+        const track = normalizeTrack(name);
+        if (track) {
+          out[track].versions.push(...versions);
+          out[track].currentVersion = Math.max(Number(g.currentVersion) || 0, maxVersionNo(versions));
+          if (g.current) out[track].current = tagVersion(g.current, track);
+        } else {
+          // 非标准轨名：按文件名归入标准轨
+          versions.forEach(v => out[formatOf(v.fileName)].versions.push(v));
+        }
+      });
+    } else {
+      (Array.isArray(raw.versions) ? raw.versions : []).forEach(v => {
+        const tv = tagVersion(v);
+        out[tv.track].versions.push(tv);
+      });
+      if (raw.current) {
+        const c = tagVersion(raw.current);
+        if (!out[c.track].current) out[c.track].current = c;
+      }
+    }
+    FORMAT_TRACKS.forEach(t => {
+      const g = out[t];
+      g.versions.sort((a, b) => (Number(a.versionNo) || 0) - (Number(b.versionNo) || 0));
+      g.currentVersion = Math.max(Number(g.currentVersion) || 0, maxVersionNo(g.versions));
+      if (!g.current) g.current = g.versions.length ? g.versions[g.versions.length - 1] : null;
+    });
+    return out;
+  }
+  /** 条目已用过的轨（有版本记录的），按 Word → PDF → 其他格式 顺序。 */
+  function nonEmptyTracks(rec) {
+    const tracks = (rec && rec.tracks) || emptyTracks();
+    return FORMAT_TRACKS
+      .map(name => Object.assign({ track: name, label: trackLabel(name) }, tracks[name]))
+      .filter(t => Array.isArray(t.versions) && t.versions.length > 0);
+  }
+  /** 条目的全部版本（跨轨），按上传时间从新到旧。 */
+  function allVersionsOf(rec) {
+    const list = [];
+    nonEmptyTracks(rec).forEach(t => t.versions.forEach(v => list.push(v)));
+    list.sort((a, b) => {
+      const at = Date.parse((a && a.uploadedAt) || '') || 0;
+      const bt = Date.parse((b && b.uploadedAt) || '') || 0;
+      if (bt !== at) return bt - at;
+      return (Number(b.versionNo) || 0) - (Number(a.versionNo) || 0);
+    });
+    return list;
+  }
+  /** 条目里最近上传的那条当前版本记录（跨轨）；没有任何版本时为 null。 */
+  function latestOf(rec) {
+    return allVersionsOf(rec)[0] || null;
+  }
+  /** 某轨的下一个版本号（各轨独立计数）。 */
+  function nextVersionOf(rec, track) {
+    const t = normalizeTrack(track) || 'other';
+    const g = (rec && rec.tracks && rec.tracks[t]) || null;
+    return (Number(g && g.currentVersion) || 0) + 1;
+  }
+  /** 跨轨查找某条版本记录；给了 track 则只在该轨内查找。 */
+  function findVersionOf(rec, versionNo, track) {
+    const wanted = Number(versionNo);
+    const tracks = nonEmptyTracks(rec).filter(t => !track || t.track === track);
+    for (const t of tracks) {
+      const hit = t.versions.find(v => Number(v.versionNo) === wanted);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
   /** 配置字段 → 展示用的中文名（供文档与界面使用）。 */
   const FIELD_LABELS = {
     githubToken: 'GitHub 令牌',
@@ -424,7 +566,22 @@
     metaPath,
     extraSlug,
     newExtraId,
-    groupVersionsByName
+    groupVersionsByName,
+    FORMAT_TRACKS,
+    TRACK_LABELS,
+    TRACK_HINTS,
+    formatOf,
+    normalizeTrack,
+    trackLabel,
+    trackOfVersion,
+    tagVersion,
+    emptyTracks,
+    normalizeTracks,
+    nonEmptyTracks,
+    allVersionsOf,
+    latestOf,
+    nextVersionOf,
+    findVersionOf
   });
 
   if (typeof module !== 'undefined' && module.exports) {
@@ -433,6 +590,9 @@
       CONFIG_FIELDS, SENSITIVE_FIELDS, INJECTABLE_FIELDS, LOCAL_FIELDS,
       BOOL_FIELDS, ENV_FIELD_MAP, FIELD_LABELS,
       currentPath, historyPath, metaPath, extraSlug, newExtraId, groupVersionsByName,
+      FORMAT_TRACKS, TRACK_LABELS, TRACK_HINTS,
+      formatOf, normalizeTrack, trackLabel, trackOfVersion, tagVersion,
+      emptyTracks, normalizeTracks, nonEmptyTracks, allVersionsOf, latestOf, nextVersionOf, findVersionOf,
       isGithubConfigured, isSupaConfigured, detectKeyFormat, isBrowserSafeKey, base64UrlDecode,
       normalizeRuntimeConfig, getConfig, configSource,
       getRuntimeConfig, hasRuntimeConfig, runtimeConfigFields, isPublicBuild,

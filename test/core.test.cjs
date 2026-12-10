@@ -564,3 +564,164 @@ test('同名文件分组：忽略缺文件名的记录、容忍空输入、大�
   assert.equal(groups.length, 2);
   assert.deepEqual(Array.from(groups, g => g.fileName).sort(), ['A.pdf', 'a.pdf']);
 });
+
+// ------------------------------------------------------------- 版本轨（Word / PDF 独立编号）
+const {
+  FORMAT_TRACKS, TRACK_LABELS, formatOf, normalizeTrack, trackLabel, trackOfVersion,
+  tagVersion, emptyTracks, normalizeTracks, nonEmptyTracks, allVersionsOf, latestOf,
+  nextVersionOf, findVersionOf
+} = PVM;
+
+test('版本轨：扩展名归轨（Word / PDF / 其他格式）', () => {
+  assert.deepEqual(Array.from(FORMAT_TRACKS), ['word', 'pdf', 'other']);
+  assert.equal(formatOf('毕业论文.docx'), 'word');
+  assert.equal(formatOf('毕业论文.doc'), 'word');
+  assert.equal(formatOf('毕业论文.DOCX'), 'word');
+  assert.equal(formatOf('毕业论文.pdf'), 'pdf');
+  assert.equal(formatOf('毕业论文.PDF'), 'pdf');
+  assert.equal(formatOf('开题报告.jpg'), 'other');
+  assert.equal(formatOf('光盘目录.zip'), 'other');
+  assert.equal(formatOf('无扩展名'), 'other');
+  assert.equal(formatOf(''), 'other');
+  assert.equal(formatOf(null), 'other');
+  assert.equal(formatOf(undefined), 'other');
+});
+
+test('版本轨：轨名归一化与中文标签', () => {
+  assert.equal(normalizeTrack('word'), 'word');
+  assert.equal(normalizeTrack('pdf'), 'pdf');
+  assert.equal(normalizeTrack('other'), 'other');
+  assert.equal(normalizeTrack('WORD'), null, '大小写敏感，非法轨名返回 null');
+  assert.equal(normalizeTrack(''), null);
+  assert.equal(normalizeTrack(undefined), null);
+  assert.equal(normalizeTrack('乱七八糟'), null);
+  // 标签对非法轨名兜底到「其他格式」
+  assert.equal(trackLabel('word'), TRACK_LABELS.word);
+  assert.equal(trackLabel('pdf'), TRACK_LABELS.pdf);
+  assert.equal(trackLabel('other'), TRACK_LABELS.other);
+  assert.equal(trackLabel('非法'), TRACK_LABELS.other);
+  assert.equal(trackLabel(null), TRACK_LABELS.other);
+});
+
+test('版本轨：旧版扁平结构的版本按文件扩展名拆轨（schema 1/2 → 3）', () => {
+  const rec = normalizeTracks({
+    currentVersion: 3,
+    current: { versionNo: 3, fileName: '毕业论文.pdf' },
+    versions: [
+      { versionNo: 1, fileName: '毕业论文.docx', size: 10 },
+      { versionNo: 2, fileName: '毕业论文.docx', size: 20 },
+      { versionNo: 3, fileName: '毕业论文.pdf', size: 30 }
+    ]
+  });
+  // Word 轨拿到两个版本、当前版本 2；PDF 轨只有一个版本
+  assert.deepEqual(Array.from(rec.word.versions, v => v.versionNo), [1, 2]);
+  assert.equal(rec.word.currentVersion, 2);
+  assert.deepEqual(Array.from(rec.pdf.versions, v => v.versionNo), [3]);
+  assert.equal(rec.pdf.currentVersion, 3);
+  assert.equal(rec.other.versions.length, 0);
+  assert.equal(rec.other.currentVersion, 0);
+  // 每条记录都被补上 track 字段
+  assert.equal(rec.word.versions[0].track, 'word');
+  assert.equal(rec.pdf.versions[0].track, 'pdf');
+});
+
+test('版本轨：Word 与 PDF 各轨版本号独立计数（同名同号不覆盖）', () => {
+  const rec = { tracks: normalizeTracks({
+    tracks: {
+      word: { currentVersion: 2, versions: [{ versionNo: 1, fileName: '论文.docx' }, { versionNo: 2, fileName: '论文.docx' }] },
+      pdf: { currentVersion: 1, versions: [{ versionNo: 1, fileName: '论文.pdf' }] }
+    }
+  }) };
+  // 两条轨各自都有 v1，且互不干扰
+  assert.equal(rec.tracks.word.currentVersion, 2);
+  assert.equal(rec.tracks.pdf.currentVersion, 1);
+  assert.equal(nextVersionOf(rec, 'word'), 3);
+  assert.equal(nextVersionOf(rec, 'pdf'), 2);
+  assert.equal(nextVersionOf(rec, 'other'), 1, '空轨下一版为 v1');
+  assert.equal(nextVersionOf(rec, '非法轨'), 1, '非法轨名兜底到 other');
+  // 跨轨查找需带 track 才唯一：v1 同时存在于两条轨
+  assert.equal(findVersionOf(rec, 1, 'word').fileName, '论文.docx');
+  assert.equal(findVersionOf(rec, 1, 'pdf').fileName, '论文.pdf');
+  assert.equal(findVersionOf(rec, 1).track, 'word', '不带 track 时按 Word → PDF 顺序命中第一条');
+  assert.equal(findVersionOf(rec, 9), null);
+});
+
+test('版本轨：轨集合的枚举、最近上传与跨轨汇总', () => {
+  assert.deepEqual(Array.from(Object.keys(emptyTracks())), Array.from(FORMAT_TRACKS));
+  assert.equal(nonEmptyTracks({ tracks: emptyTracks() }).length, 0);
+  assert.equal(nonEmptyTracks(null).length, 0);
+
+  const rec = { tracks: normalizeTracks({
+    tracks: {
+      word: { currentVersion: 2, versions: [{ versionNo: 1, fileName: 'a.docx', uploadedAt: '2026-03-01T10:00:00Z' }, { versionNo: 2, fileName: 'a.docx', uploadedAt: '2026-03-02T10:00:00Z' }] },
+      pdf: { currentVersion: 1, versions: [{ versionNo: 1, fileName: 'a.pdf', uploadedAt: '2026-03-05T10:00:00Z' }] }
+    }
+  }) };
+  assert.equal(nonEmptyTracks(rec).length, 2);
+  assert.deepEqual(Array.from(nonEmptyTracks(rec), t => t.track), ['word', 'pdf']);
+  assert.deepEqual(Array.from(nonEmptyTracks(rec), t => t.label), [TRACK_LABELS.word, TRACK_LABELS.pdf]);
+  // 跨轨汇总按上传时间从新到旧
+  assert.deepEqual(Array.from(allVersionsOf(rec), v => v.fileName), ['a.pdf', 'a.docx', 'a.docx']);
+  assert.equal(latestOf(rec).fileName, 'a.pdf', '最近上传是 PDF 轨的版本');
+  assert.equal(allVersionsOf(null).length, 0);
+  assert.equal(latestOf({}), null);
+});
+
+test('版本轨：记录自带 track 优先于文件名推断（trackOfVersion / tagVersion）', () => {
+  assert.equal(trackOfVersion({ track: 'pdf', fileName: '论文.docx' }), 'pdf');
+  assert.equal(trackOfVersion({ fileName: '论文.docx' }), 'word', '无 track 时按扩展名推断');
+  assert.equal(trackOfVersion({ track: '非法', fileName: '论文.docx' }), 'word');
+  assert.equal(trackOfVersion(null), 'other');
+  const tagged = tagVersion({ versionNo: 1, fileName: '论文.pdf' }, 'word');
+  assert.equal(tagged.track, 'word', '显式 fallbackTrack 优先于扩展名推断');
+  assert.equal(tagged.fileName, '论文.pdf');
+  assert.equal(tagged.versionNo, 1);
+  const plain = tagVersion({ versionNo: 2, fileName: '论文.pdf' });
+  assert.equal(plain.track, 'pdf');
+  assert.equal(tagVersion(null).track, 'other', '空记录也能安全补轨');
+});
+
+test('版本轨：非标准轨名会被归入标准轨，不丢版本', () => {
+  const rec = normalizeTracks({
+    tracks: { 'weird-track': { currentVersion: 0, versions: [{ versionNo: 1, fileName: 'x.pdf' }, { versionNo: 2, fileName: 'y.jpg' }] } }
+  });
+  assert.equal(rec.pdf.versions.length, 1);
+  assert.equal(rec.other.versions.length, 1);
+  assert.equal(rec.pdf.currentVersion, 1);
+  assert.equal(rec.other.currentVersion, 2);
+});
+
+// ------------------------------------------------------------- Supabase 侧的版本轨
+test('Supabase 版本唯一键带上 track：Word v1 与 PDF v1 各自入库、互不覆盖', async () => {
+  const calls = [];
+  window.supabase = {
+    createClient: () => ({
+      from: t => ({
+        upsert: (payload, opts) => { calls.push({ table: t, payload, opts }); return Promise.resolve({ error: null }); }
+      })
+    })
+  };
+  const store = new PVM.SupaStore({ supabaseUrl: 'https://demo.supabase.co', supabaseKey: 'sb_publishable_demo' });
+  await store.addVersion({ kind: 'material', slug: 'final-thesis', track: 'word', version_no: 1, file_name: '毕业论文.docx' });
+  await store.addVersion({ kind: 'material', slug: 'final-thesis', track: 'pdf', version_no: 1, file_name: '毕业论文.pdf' });
+  assert.equal(calls.length, 2);
+  // 唯一键口径必须是 (slug, track, version_no)，否则 PDF v1 会顶掉 Word v1
+  assert.equal(calls[0].opts.onConflict, 'slug,track,version_no');
+  assert.equal(calls[0].table, 'pvm_versions');
+  assert.equal(calls[0].payload.track, 'word');
+  assert.equal(calls[1].payload.track, 'pdf');
+  assert.equal(calls[0].payload.version_no, 1);
+  assert.equal(calls[1].payload.version_no, 1);
+  // 未显式给 track 时兜底为 other，保证老调用点也能写库
+  await store.addVersion({ kind: 'material', slug: 'final-thesis', version_no: 1, file_name: '图纸.zip' });
+  assert.equal(calls[2].payload.track, 'other');
+  delete window.supabase;
+});
+
+test('Supabase 备份路径按版本轨分目录，避免 Word v1 与 PDF v1 备份重名', () => {
+  const store = new PVM.SupaStore({ supabaseUrl: 'https://demo.supabase.co', supabaseKey: 'sb_publishable_demo' });
+  assert.equal(store.storagePath('final-thesis', 1, 'abc1234', '毕业论文.docx', 'word'), 'final-thesis/word/v1_abc1234__毕业论文.docx');
+  assert.equal(store.storagePath('final-thesis', 1, 'def5678', '毕业论文.pdf', 'pdf'), 'final-thesis/pdf/v1_def5678__毕业论文.pdf');
+  assert.equal(store.storagePath('final-thesis', 2, 'abc9999', '开题报告.jpg', 'other'), 'final-thesis/other/v2_abc9999__开题报告.jpg');
+  assert.equal(store.storagePath('final-thesis', 1, 'abc1234', 'x.bin'), 'final-thesis/other/v1_abc1234__x.bin', '缺 track 时兜底 other');
+});
