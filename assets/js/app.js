@@ -1406,7 +1406,7 @@
   // ------------------------------------------------------------- 渲染：版本与校验
   /**
    * 某个版本的签名标记：下载时注入的签名会记在本机，这里只显示「是否已签名 + 签名日期」，
-   * 悬停可看签名值 / 算法 / 密钥标识（Office 文件的证书签名写在包的 _xmlsignatures 部件内，其余格式写在不可见元数据或随文件附带的同名签名文件中）。
+   * 悬停可看签名值 / 算法 / 密钥标识（完整签名块写在文件的不可见元数据里，或随文件附带的同名签名文件中）。
    */
   function sigBadge(kind, key, track, versionNo) {
     const s = Signature.getSignature(Signature.sigRecordKey(kind, key, track, versionNo));
@@ -1424,7 +1424,7 @@
 
     view.innerHTML = `
       <div class="page-head"><h2>版本与校验</h2>
-        <p>所有版本只增不改，历史文件随每次 commit 永久保存在仓库 history 目录；Word 与 PDF 各自独立编号，可与 Supabase 元数据 / 备份做交叉校验。下载任一版本时会自动写入数字签名：Office 文件（docx / xlsx / pptx）写入符合 ECMA-376 的数字证书签名，会出现在 Windows 文件属性「数字签名」标签页（嵌入式签名 + 目录签名），正文部件一个字节都不改；PDF / 图片 / 压缩包等则写入不可见元数据签名（原文件字节不改，打开文件看不到多余页面或批注）。签名留痕记录在 Supabase，拿到文件的人可在「签名核验」页就地复核内容有没有被改过。</p></div>
+        <p>所有版本只增不改，历史文件随每次 commit 永久保存在仓库 history 目录；Word 与 PDF 各自独立编号，可与 Supabase 元数据 / 备份做交叉校验。下载任一版本时会自动写入数字签名（HMAC-SHA256，签名覆盖原始文件 SHA-256），签名写进文件的不可见元数据（PDF 为增量追加、原文件字节不改，Word / Excel / PPT 写文档属性，压缩包写存档注释，图片写元数据），打开文件看不到多余页面或批注；签名留痕记录在 Supabase。</p></div>
       <div class="verify-toolbar">
         <button class="btn" id="btn-verify-quick">元数据校验</button>
         <button class="btn" id="btn-verify-deep">深度校验（下载比对三方文件）</button>
