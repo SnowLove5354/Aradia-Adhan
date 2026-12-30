@@ -35,6 +35,16 @@
   const PKG_RELS_PATH = '_rels/.rels';
   const REL_ORIGIN_TYPE = 'http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin';
   const REL_SIG_TYPE = 'http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/signature';
+  const REL_CORE_PROPS_TYPE = 'http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties';
+  const REL_EXT_PROPS_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties';
+  const PKG_PROPS_PATH = 'docprops/core.xml';
+  /**
+   * 不纳入签名的关系类型（与 ECMA-376 实现一致）：
+   *   · origin            —— 它在"确定被签集合"之后才加入，不属于被签内容；
+   *   · core-properties   —— 指向 docProps/core.xml，是包属性（PackageProperties），不是普通部件；
+   *   · extended-properties —— 同上，属于文档属性域，随打开/保存易变，纳入签名会导致签名频繁失效。
+   */
+  const UNSIGNED_REL_TYPES = [REL_ORIGIN_TYPE, REL_CORE_PROPS_TYPE, REL_EXT_PROPS_TYPE];
   const CT_ORIGIN = 'application/vnd.openxmlformats-package.digital-signature-origin';
   const CT_SIG = 'application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml';
 
@@ -83,14 +93,37 @@
    * 排除：签名基础设施自身（_xmlsignatures/*）、[Content_Types].xml、包级 _rels/.rels
    *       （这三者在签名之后才写入/变更，按 OPC 规范不属于被签内容）。
    */
+  /**
+   * 从包级关系里解析"包属性"（PackageProperties = docProps/core.xml）的部件路径。
+   * 包属性由 core-properties 关系指向，属于文档属性域而非普通部件；按 ECMA-376 与
+   * .NET PackageDigitalSignatureManager 的行为不纳入签名（POI 读取它时会抛
+   * “Operation not authorized”，会让整份签名被判为不可读）。路径可能被实现方改名，
+   * 因此按关系解析而不是硬编码。
+   */
+  function packagePropertyPaths(pkgRelsXml) {
+    const set = new Set();
+    for (const r of parseRelationships(pkgRelsXml || '')) {
+      if (r.Type !== REL_CORE_PROPS_TYPE) continue;
+      const t = String(r.Target || '').replace(/^\/+/, '').replace(/^\.\//, '');
+      if (t) set.add(t.toLowerCase());
+    }
+    if (!set.size) set.add(PKG_PROPS_PATH.toLowerCase());
+    return set;
+  }
+
   async function collectParts(zip) {
     const normal = [];   // {name, bytes}
     const rels = [];     // {name, bytes, rels: [{Id,Type,Target,TargetMode?}]}
     const files = [];
     zip.forEach((relativePath, entry) => { if (!entry.dir) files.push(relativePath); });
 
+    const pkgRelsName = files.find(n => n.toLowerCase() === PKG_RELS_PATH.toLowerCase());
+    const pkgProps = packagePropertyPaths(pkgRelsName
+      ? utf8(new Uint8Array(await zip.file(pkgRelsName).async('uint8array'))) : '');
+
     for (const name of files) {
       if (name === CONTENT_TYPES_PATH) continue;   // 内容类型流按 .NET 规则不进 Manifest
+      if (pkgProps.has(name.toLowerCase())) continue;  // 包属性（docProps/core.xml）不进 Manifest
       if (name === ORIGIN_PATH || name === SIG_PATH || name === ORIGIN_RELS_PATH) continue;
       if (/^_xmlsignatures\//i.test(name)) continue;          // 旧签名一律清除后重签
       const bytes = new Uint8Array(await zip.file(name).async('uint8array'));
@@ -211,20 +244,24 @@
   function ensureContentTypes(xml) {
     let out = xml || `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>`;
-    const overrides = [
-      { part: '/' + ORIGIN_PATH, ct: CT_ORIGIN },
-      { part: '/' + SIG_PATH, ct: CT_SIG }
-    ];
-    for (const o of overrides) {
-      const re = new RegExp('<Override\\b[^>]*PartName="' + escapeReg(o.part) + '"[^>]*/?>', 'i');
-      const tag = `<Override PartName="${o.part}" ContentType="${o.ct}"/>`;
-      if (re.test(out)) {
-        out = out.replace(re, tag);
-      } else {
-        if (/<\/Types>\s*$/i.test(out)) out = out.replace(/<\/Types>\s*$/i, tag + '</Types>');
-        else out = out.replace(/\/?>\s*$/, '/>' + tag);
-      }
-    }
+
+    // 1) 清理历史版本写入的 origin.sigs Override（改用 Default 声明）
+    out = out.replace(new RegExp('<Override\\b[^>]*PartName="/' + escapeReg(ORIGIN_PATH) + '"[^>]*/?>', 'ig'), '');
+
+    // 2) Default Extension="sigs" → 数字签名起源部件类型（与 Word/.NET、Apache POI 相同写法）
+    const sigsTag = `<Default Extension="sigs" ContentType="${CT_ORIGIN}"/>`;
+    const sigsRe = /<Default\b[^>]*Extension="sigs"[^>]*\/?>/i;
+    if (sigsRe.test(out)) out = out.replace(sigsRe, sigsTag);
+    else if (/<Types\b[^>]*>/i.test(out)) out = out.replace(/(<Types\b[^>]*>)/i, '$1' + sigsTag);
+    else out = out.replace(/\/?>\s*$/, '/>' + sigsTag);
+
+    // 3) sig1.xml → Override
+    const sigTag = `<Override PartName="/${SIG_PATH}" ContentType="${CT_SIG}"/>`;
+    const sigRe = new RegExp('<Override\\b[^>]*PartName="/' + escapeReg(SIG_PATH) + '"[^>]*/?>', 'i');
+    if (sigRe.test(out)) out = out.replace(sigRe, sigTag);
+    else if (/<\/Types>\s*$/i.test(out)) out = out.replace(/<\/Types>\s*$/i, sigTag + '</Types>');
+    else out = out.replace(/\/?>\s*$/, '/>' + sigTag);
+
     return out;
   }
   function escapeReg(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
@@ -314,14 +351,11 @@
       });
     }
 
-    // 1b) 关系部件：每个 .rels 一条 Reference；只签其中"内部关系"。
-    //     包级 _rels/.rels 额外排除 origin（digital-signature/origin）关系本身，
-    //     因为它在"确定被签集合"之后才加入；文档级 .rels 全部内部关系照签。
+    // 1b) 关系部件：每个 .rels 一条 Reference；只签其中的"内部且应纳入"关系。
+    //     origin 关系在被签集合确定后才加入；core/extended-properties 指向包属性，均不纳入。
     for (const r of rels) {
-      let chosen = r.rels.filter(x => (x.TargetMode || 'Internal') === 'Internal');
-      if (r.name === PKG_RELS_PATH) {
-        chosen = chosen.filter(x => x.Type !== REL_ORIGIN_TYPE);
-      }
+      const chosen = r.rels.filter(x => (x.TargetMode || 'Internal') === 'Internal'
+        && UNSIGNED_REL_TYPES.indexOf(x.Type) < 0);
       if (!chosen.length) continue;
       const canon = relationshipsCanonical(chosen);
       refs.push({
@@ -337,12 +371,14 @@
 
     const sigTime = manifestTimeIso();
 
-    // 2) Object（Manifest + 签名属性），算其 C14n 摘要
-    const objectXml = buildObjectXml(refs, identity, sigTime, meta);
+    // 2) 两个 Object 各自算 C14n 摘要：包对象（Manifest）+ Office 保留对象（签名详情）
+    const objectXml = buildPackageObjectXml(refs, sigTime);
     const objectDigest = await sha256B64(new TextEncoder().encode(objectXml));
+    const officeXml = buildOfficeObjectXml(identity, meta);
+    const officeDigest = await sha256B64(new TextEncoder().encode(officeXml));
 
     // 3) SignedInfo（C14n）→ SHA-256 摘要 + RSA-SHA256 签名
-    const signedInfoXml = buildSignedInfo(refs, objectDigest);
+    const signedInfoXml = buildSignedInfo(objectDigest, officeDigest);
     const signedInfoBytes = new TextEncoder().encode(signedInfoXml);
     const signatureValue = b64(await PVM.X509.signBytes(signedInfoBytes));
 
@@ -350,7 +386,7 @@
     zip.file(ORIGIN_PATH, originSigsPart(), { createFolders: true });
     zip.file(ORIGIN_RELS_PATH, originSigsRels(), { createFolders: true });
     zip.file(SIG_PATH, finalSignatureXml({
-      refs, identity, sigTime, meta, objectDigest, signedInfoXml, signatureValue
+      refs, identity, sigTime, meta, signedInfoXml, signatureValue
     }), { createFolders: true });
 
     const outBytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }));
@@ -392,27 +428,17 @@
       + `</Reference>`;
   }
 
-  /** 被签 Object 的 C14n 字节（Manifest 引用全部部件 + Office/时间两个签名属性）。 */
-  function buildObjectXml(refs, identity, sigTime, meta) {
+  /**
+   * 被签的包对象（<Object Id="idPackageObject">）：Manifest（部件 + 关系引用）+ 签名时间。
+   * 元素上显式写 xmlns 是必要的：对子树做 inclusive C14n 时，祖先（Signature）的默认
+   * 命名空间声明会被提升到最外层元素上，字符串这样拼才与规范化字节逐字节一致。
+   */
+  function buildPackageObjectXml(refs, sigTime) {
     const refXml = refs.map(c14nRef).join('');
-    const signer = xmlEscape((meta && meta.cn) || identity.cn || '本机签名');
-    const title = xmlEscape((meta && meta.fileName) || '');
-    const comments = xmlEscape(`签名自论文版本管理平台，签名者：${(meta && meta.cn) || identity.cn || '本机签名'}；文件：${(meta && meta.fileName) || ''}`);
     return `<Object xmlns="${XML_SIG_NS}" Id="idPackageObject">`
       + `<Manifest>${refXml}</Manifest>`
       + `<SignatureProperties>`
-      + `<SignatureProperty Id="idOfficeV1Details" Target="#idSignature">`
-      + `<SignatureInfoV1 xmlns="http://schemas.microsoft.com/office/2006/09/digsig">`
-      + `<SetupID></SetupID><SignatureText></SignatureText><SignatureImage></SignatureImage>`
-      + `<SignatureComments>${comments}</SignatureComments>`
-      + `<WindowsVersion>10.0</WindowsVersion><OfficeVersion>16.0000</OfficeVersion>`
-      + `<ApplicationVersion>16.0000</ApplicationVersion><Monitors>1</Monitors>`
-      + `<HorizontalResolution>96</HorizontalResolution><VerticalResolution>96</VerticalResolution>`
-      + `<ColorDepth>32</ColorDepth><MonitorLeft>0</MonitorLeft><MonitorTop>0</MonitorTop>`
-      + `<MonitorRight>1920</MonitorRight><MonitorBottom>1080</MonitorBottom>`
-      + `</SignatureInfoV1>`
-      + `</SignatureProperty>`
-      + `<SignatureProperty Id="idSignatureTime" Target="#idSignature">`
+      + `<SignatureProperty Id="idSignatureTime" Target="#idPackageSignature">`
       + `<mdssi:SignatureTime xmlns:mdssi="${OPC_DS_NS}">`
       + `<mdssi:Format>YYYY-MM-DDThh:mm:ss.sTZD</mdssi:Format>`
       + `<mdssi:Value>${sigTime}</mdssi:Value>`
@@ -422,9 +448,39 @@
       + `</Object>`;
   }
 
-  /** 被签 SignedInfo 的 C14n 字节。第一个 Reference 指向 Object，其余为部件。 */
-  function buildSignedInfo(refs, objectDigest) {
-    const refXml = refs.map(c14nRef).join('');
+  /**
+   * Office 保留对象（<Object Id="idOfficeObject">）：签名详情 SignatureInfoV1。
+   * [MS-OFFCRYPTO] 规定 SignedInfo 只允许引用 #idPackageObject 与 #idOfficeObject，
+   * Office / Windows 从后者读取"签名详细信息"（签名者、说明、摘要算法等）。
+   */
+  function buildOfficeObjectXml(identity, meta) {
+    const cn = (meta && meta.cn) || identity.cn || '本机签名';
+    const comments = xmlEscape(`签名自论文版本管理平台，签名者：${cn}；文件：${(meta && meta.fileName) || ''}`);
+    return `<Object xmlns="${XML_SIG_NS}" Id="idOfficeObject">`
+      + `<SignatureProperties>`
+      + `<SignatureProperty Id="idOfficeV1Details" Target="#idPackageSignature">`
+      + `<SignatureInfoV1 xmlns="http://schemas.microsoft.com/office/2006/09/digsig">`
+      + `<SetupID></SetupID><SignatureText></SignatureText><SignatureImage></SignatureImage>`
+      + `<SignatureComments>${comments}</SignatureComments>`
+      + `<WindowsVersion>10.0</WindowsVersion><OfficeVersion>16.0000</OfficeVersion>`
+      + `<ApplicationVersion>16.0000</ApplicationVersion><Monitors>1</Monitors>`
+      + `<HorizontalResolution>96</HorizontalResolution><VerticalResolution>96</VerticalResolution>`
+      + `<ColorDepth>32</ColorDepth><MonitorLeft>0</MonitorLeft><MonitorTop>0</MonitorTop>`
+      + `<MonitorRight>1920</MonitorRight><MonitorBottom>1080</MonitorBottom>`
+      + `<SignatureType>1</SignatureType>`
+      + `<ManifestHashAlgorithm>${SHA256_NS}</ManifestHashAlgorithm>`
+      + `</SignatureInfoV1>`
+      + `</SignatureProperty>`
+      + `</SignatureProperties>`
+      + `</Object>`;
+  }
+
+  /**
+   * SignedInfo：只允许两条 Reference —— #idPackageObject 与 #idOfficeObject（[MS-OFFCRYPTO] MUST）。
+   * 部件与关系的引用一律放在 Manifest 内；把它们直接写进 SignedInfo 会让 Windows / Office
+   * 无法识别该签名（属性面板里表现为没有任何签名条目）。
+   */
+  function buildSignedInfo(objectDigest, officeDigest) {
     return `<SignedInfo xmlns="${XML_SIG_NS}">`
       + `<CanonicalizationMethod Algorithm="${C14N_NS}"></CanonicalizationMethod>`
       + `<SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"></SignatureMethod>`
@@ -432,20 +488,23 @@
       + `<DigestMethod Algorithm="${SHA256_NS}"></DigestMethod>`
       + `<DigestValue>${objectDigest}</DigestValue>`
       + `</Reference>`
-      + `${refXml}`
+      + `<Reference Type="http://www.w3.org/2000/09/xmldsig#Object" URI="#idOfficeObject">`
+      + `<DigestMethod Algorithm="${SHA256_NS}"></DigestMethod>`
+      + `<DigestValue>${officeDigest}</DigestValue>`
+      + `</Reference>`
       + `</SignedInfo>`;
   }
 
-  /** 最终 sig1.xml：被签的 SignedInfo / Object 原样嵌入（不再缩进），保证与签名字节一致。 */
+  /** 最终 sig1.xml：被签的 SignedInfo 与两个 Object 原样嵌入，保证与签名字节一致。 */
   function finalSignatureXml(arg) {
-    const { refs, identity, sigTime, meta, objectDigest, signedInfoXml, signatureValue } = arg;
-    const objectXml = buildObjectXml(refs, identity, sigTime, meta);
+    const { refs, identity, sigTime, meta, signedInfoXml, signatureValue } = arg;
     return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n`
-      + `<Signature xmlns="${XML_SIG_NS}" Id="idSignature">`
+      + `<Signature xmlns="${XML_SIG_NS}" Id="idPackageSignature">`
       + signedInfoXml
-      + `<SignatureValue Id="idSignatureValue">${signatureValue}</SignatureValue>`
+      + `<SignatureValue Id="idPackageSignature-signature-value">${signatureValue}</SignatureValue>`
       + `<KeyInfo><X509Data><X509Certificate>${identity.certBase64.replace(/\s+/g, '')}</X509Certificate></X509Data></KeyInfo>`
-      + objectXml
+      + buildPackageObjectXml(refs, sigTime)
+      + buildOfficeObjectXml(identity, meta)
       + `</Signature>`;
   }
 
@@ -454,7 +513,8 @@
       ORIGIN_PATH, SIG_PATH, ORIGIN_RELS_PATH, CONTENT_TYPES_PATH, PKG_RELS_PATH,
       isSignableOoxml, signPackage,
       relationshipsCanonical, parseRelationships, ensureContentTypes, addOriginRelationship,
-      partRefUri, relsRefUri, buildSignedInfo, buildObjectXml, collectParts, c14nRef,
+      partRefUri, relsRefUri, buildSignedInfo, buildPackageObjectXml, buildOfficeObjectXml,
+      collectParts, packagePropertyPaths, c14nRef, UNSIGNED_REL_TYPES, PKG_PROPS_PATH,
       _getJSZip: getJSZip
     }
   });

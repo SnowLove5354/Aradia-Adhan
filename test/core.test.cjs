@@ -1097,3 +1097,103 @@ test('数字签名：PDF 已加密或结构损坏时降级为同名签名文件�
   assert.equal(broken.mode, 'sidecar');
   assert.deepEqual(Array.from(broken.bytes), Array.from(brokenSrc), '结构损坏时同样不改动原文件');
 });
+
+// ==================== 浏览器端验签（OPC 证书签名核验） ====================
+// 独立上下文加载 x509 / opc / verify 并配好 JSZip，模拟「把下载的文件拖进核验页」的整条链路。
+const verifyCtx = (function () {
+  const w = {};
+  w.window = w;
+  const context = vm.createContext(Object.assign(w, {
+    console, crypto, TextEncoder, TextDecoder, setTimeout, Uint8Array, ArrayBuffer,
+    btoa: s => Buffer.from(s, 'binary').toString('base64'),
+    atob: s => Buffer.from(s, 'base64').toString('binary'),
+    JSZip: require('jszip')
+  }));
+  for (const f of ['hash.js', 'x509.js', 'opc.js', 'verify.js']) {
+    vm.runInContext(fs.readFileSync(path.join(jsDir, f), 'utf8'), context, { filename: f });
+  }
+  return w.PVM;
+})();
+
+const VERIFY_RELS_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
+const VERIFY_RELS_TYPE = 'application/vnd.openxmlformats-package.relationships+xml';
+
+function makeVerifyDocx() {
+  const JSZip = require('jszip');
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
+    + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    + `<Default Extension="rels" ContentType="${VERIFY_RELS_TYPE}"/>`
+    + '<Default Extension="xml" ContentType="application/xml"/>'
+    + '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+    + '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+    + '</Types>');
+  zip.file('_rels/.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
+    + `<Relationships xmlns="${VERIFY_RELS_NS}">`
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+    + '</Relationships>');
+  zip.file('word/_rels/document.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
+    + `<Relationships xmlns="${VERIFY_RELS_NS}">`
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+    + '</Relationships>');
+  zip.file('word/document.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
+    + '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>开题报告正文-防篡改测试</w:t></w:r></w:p></w:body></w:document>');
+  zip.file('word/styles.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
+    + '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults/></w:styles>');
+  return zip;
+}
+
+test('验签：未签名的 docx 明确报告"没有签名"，不会被误判为已签名', async () => {
+  const bytes = new Uint8Array(await makeVerifyDocx().generateAsync({ type: 'uint8array' }));
+  const r = await verifyCtx.Verify.verifyPackage(bytes);
+  assert.equal(r.isPackage, true);
+  assert.equal(r.hasSignature, false);
+  assert.equal(verifyCtx.Verify.overall(r).level, 'none');
+});
+
+test('验签：非 Office 文件不会被当作可核验的 OOXML 包', async () => {
+  const r = await verifyCtx.Verify.verifyPackage(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+  assert.equal(r.isPackage, false);
+  assert.equal(verifyCtx.Verify.overall(r).level, 'error');
+});
+
+test('验签：证书签名的 docx 验签通过，读出签名者 / 指纹 / 逐部件摘要一致', async () => {
+  const id = await verifyCtx.X509.ensureIdentity({ cn: '姬升轶-论文版本管理平台', o: '长春电子科技学院' });
+  const orig = new Uint8Array(await makeVerifyDocx().generateAsync({ type: 'uint8array' }));
+  const signed = await verifyCtx.OPC.signPackage(orig, id, { fileName: '开题报告.docx' });
+  const r = await verifyCtx.Verify.verifyPackage(signed.bytes);
+  const s = r.signatures[0];
+  assert.equal(r.hasSignature, true, '能定位到签名部件');
+  assert.equal(s.signatureValueValid, true, '证书公钥验签通过');
+  assert.equal(s.ok, true, '整体判定为有效');
+  assert.equal(s.certificate.cn, '姬升轶-论文版本管理平台', '从证书读出签名者 CN');
+  assert.match(s.certificate.fingerprint, /^[0-9A-F]{64}$/, '证书指纹为 64 位十六进制');
+  assert.ok(s.references.every(x => x.ok), '所有被签部件摘要一致');
+  assert.equal(s.references.filter(x => x.kind === 'part').length, 2, '覆盖 2 个内容部件');
+  assert.equal(s.references.filter(x => x.kind === 'relationships').length, 2, '覆盖 2 个关系部件');
+  assert.equal(verifyCtx.Verify.overall(r).level, 'ok');
+});
+
+test('验签：改动正文字节后能定位到具体部件并判为无效，未动部件仍一致', async () => {
+  const JSZip = require('jszip');
+  const id = await verifyCtx.X509.ensureIdentity({ cn: '姬升轶-论文版本管理平台' });
+  const orig = new Uint8Array(await makeVerifyDocx().generateAsync({ type: 'uint8array' }));
+  const signed = await verifyCtx.OPC.signPackage(orig, id, { fileName: '开题报告.docx' });
+
+  const zip = await JSZip.loadAsync(signed.bytes);
+  const body = new TextDecoder().decode(await zip.file('word/document.xml').async('uint8array'));
+  zip.file('word/document.xml', body.replace('开题报告正文-防篡改测试', '开题报告正文-已被篡改'));
+  const bad = new Uint8Array(await zip.generateAsync({ type: 'uint8array' }));
+
+  const r = await verifyCtx.Verify.verifyPackage(bad);
+  const s = r.signatures[0];
+  assert.equal(s.ok, false, '篡改后整体不通过');
+  assert.ok(s.tampered.some(u => u.indexOf('word/document.xml') >= 0), '定位到 word/document.xml');
+  assert.ok(s.references.some(x => x.partName === 'word/styles.xml' && x.ok), '未改动的 styles.xml 仍一致');
+  assert.equal(verifyCtx.Verify.overall(r).level, 'bad');
+});
