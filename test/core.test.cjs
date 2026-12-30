@@ -817,15 +817,15 @@ test('数字签名：签名覆盖内容指纹，可脱离平台复算复核，�
   assert.notEqual(await PVM.hmacSha256Hex(PVM.hexToBytes(key.secret), tampered), rec.signature);
 });
 
-test('数字签名：图片等二进制无法就地注入，回退同名签名文件且原文件字节不变', async () => {
-  const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]); // 伪 JPEG 头
+test('数字签名：无元数据可写的老式二进制，回退同名签名文件且原文件字节不变', async () => {
+  const bytes = new Uint8Array([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00, 0x01]); // 老式 RAR 头
   const out = await Signature.signAndInject(bytes, {
     kind: 'material', material: '外文翻译', code: 'M03', track: 'other', trackLabel: '其他格式',
-    versionNo: 1, fileName: 'translation.jpg', size: bytes.byteLength
+    versionNo: 1, fileName: 'translation.rar', size: bytes.byteLength
   });
   assert.equal(out.mode, 'sidecar');
   assert.equal(out.record.injectMode, 'sidecar');
-  assert.equal(out.sidecar.name, 'translation.jpg.签名.txt');
+  assert.equal(out.sidecar.name, 'translation.rar.签名.txt');
   assert.match(out.sidecar.text, /论文材料数字签名/);
   assert.equal(out.bytes, bytes, 'sidecar 模式下原文件字节必须原样保留');
   assert.match(out.modeLabel, /同名签名文件/);
@@ -835,10 +835,136 @@ test('数字签名：按文件真实头部判定类型，不信任扩展名', ()
   assert.equal(Signature.sniff(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31])), 'pdf');
   assert.equal(Signature.sniff(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0])), 'zip');
   assert.equal(Signature.sniff(new Uint8Array([0x50, 0x4b, 0x05, 0x06, 0, 0])), 'zip', '空压缩包也认');
-  assert.equal(Signature.sniff(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), 'binary');
+  assert.equal(Signature.sniff(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0])), 'jpeg');
+  assert.equal(Signature.sniff(new Uint8Array([0xff, 0xd8, 0xff, 0xe1, 0, 0])), 'jpeg');
+  assert.equal(Signature.sniff(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), 'png');
+  assert.equal(Signature.sniff(new Uint8Array([0x52, 0x61, 0x72, 0x21])), 'binary', '老式 .rar 无元数据可写');
   assert.equal(Signature.sniff(new Uint8Array(0)), 'binary');
   assert.equal(Signature.sidecarName('图纸.zip'), '图纸.zip.签名.txt');
-  assert.equal(Signature.ZIP_ENTRY, 'PVM-SIGNATURE.txt');
+  assert.equal(Signature.ZIP_ENTRY, undefined, '不再往压缩包内新增签名成员（改为存档注释 / 文档属性）');
+  assert.equal(Signature.MODE_LABELS.pdf, 'PDF 文档信息字典签名（不可见 · 原文件字节零改动）');
+  assert.equal(Signature.MODE_LABELS.jpeg, '图片 XMP 元数据签名（不可见）');
+  assert.equal(Signature.MODE_LABELS.ooxml, 'Office 文档属性签名（不可见）');
+});
+
+test('数字签名：注入方式说明为「不可见」，不再出现签名页 / 签名段字样', () => {
+  const text = Signature.signatureBlockText({
+    kind: 'material', material: '毕业论文（设计）', code: 'M08', track: 'pdf', trackLabel: 'PDF',
+    versionNo: 1, fileName: '毕业论文.pdf', size: 100, contentSha256: 'aa'.repeat(32),
+    algo: 'HMAC-SHA256', keyId: 'beef1234', signedAt: '2026-12-30T04:00:00.000Z', signature: 'bb'.repeat(32)
+  });
+  assert.match(text, /不可见元数据/);
+  assert.match(text, /打开文件看不到签名/);
+  assert.equal(/签名页(?!面)/.test(text), false, '不应再出现「签名页」的可见注入口径');
+  assert.equal(text.indexOf('签名段'), -1);
+});
+
+test('数字签名：JPEG 写不可见 XMP 元数据段，像素数据原样保留', async () => {
+  const src = Signature.concatBytes([
+    new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]), // SOI + APP0(JFIF)
+    new Uint8Array([0x01, 0x02, 0x03, 0x04]),                                    // 伪像素载荷
+    new Uint8Array([0xff, 0xd9])                                                 // EOI
+  ]);
+  const out = await Signature.signAndInject(src, {
+    kind: 'material', material: '图纸', code: 'M09', track: 'other', trackLabel: '其他格式',
+    versionNo: 2, fileName: '图纸.jpg', size: src.byteLength
+  });
+  assert.equal(out.mode, 'jpeg');
+  assert.equal(out.record.injectMode, 'jpeg');
+  assert.equal(out.sidecar, null, '不可见注入成功时不再附带同名签名文件');
+  assert.equal(out.bytes[0], 0xff);
+  assert.equal(out.bytes[1], 0xd8);
+  assert.equal(out.bytes[2], 0xff, 'XMP 段紧跟 SOI');
+  assert.equal(out.bytes[3], 0xe1);
+  const segLen = (out.bytes[4] << 8) + out.bytes[5];
+  assert.equal(out.bytes.length, src.length + segLen + 2, '只多出一个 APP1 段（2 字节标记 + segLen）');
+  const nsLen = Signature.XMP_NS.length + 1;
+  assert.equal(new TextDecoder().decode(out.bytes.subarray(6, 6 + nsLen)), Signature.XMP_NS + '\u0000');
+  assert.deepEqual(Array.from(out.bytes.subarray(4 + segLen)), Array.from(src.subarray(2)), '原字节（含像素）原样保留');
+  const read = Signature.readJpegXmp(out.bytes);
+  assert.match(read, /pvm:signature/);
+  assert.match(read, new RegExp(out.record.signature, 'i'));
+  assert.match(read, /论文材料数字签名/);
+  assert.equal(Signature.readJpegXmp(src), '', '未注入时不带 XMP');
+});
+
+test('数字签名：PNG 写不可见 iTXt 文本块，块 CRC 正确、像素数据原样保留', async () => {
+  const pngSig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Signature.pngChunk('IHDR', new Uint8Array([0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0]));
+  const idat = Signature.pngChunk('IDAT', new Uint8Array([0x78, 0x9c, 0x63, 0x00]));
+  const iend = Signature.pngChunk('IEND', new Uint8Array(0));
+  const src = Signature.concatBytes([pngSig, ihdr, idat, iend]);
+  assert.equal(Signature.crc32(new TextEncoder().encode('123456789')).toString(16), 'cbf43926', 'CRC-32 与标准实现一致');
+  const out = await Signature.signAndInject(src, {
+    kind: 'extra', material: '光盘图纸', code: '其他', track: 'other', trackLabel: '其他格式',
+    versionNo: 1, fileName: '图纸.png', size: src.byteLength
+  });
+  assert.equal(out.mode, 'png');
+  assert.equal(out.record.injectMode, 'png');
+  assert.equal(out.sidecar, null);
+  // 新增块插在 IEND 之前，原有各块（含像素数据）整体保留
+  const itxtAt = 8 + ihdr.length + idat.length;
+  assert.equal(String.fromCharCode(out.bytes[itxtAt + 4], out.bytes[itxtAt + 5], out.bytes[itxtAt + 6], out.bytes[itxtAt + 7]), 'iTXt');
+  const itxtLen = ((out.bytes[itxtAt] << 24) >>> 0) + (out.bytes[itxtAt + 1] << 16) + (out.bytes[itxtAt + 2] << 8) + out.bytes[itxtAt + 3];
+  const crcIn = out.bytes.subarray(itxtAt + 4, itxtAt + 8 + itxtLen);
+  const crcGot = ((out.bytes[itxtAt + 8 + itxtLen] << 24) >>> 0) + (out.bytes[itxtAt + 9 + itxtLen] << 16)
+    + (out.bytes[itxtAt + 10 + itxtLen] << 8) + out.bytes[itxtAt + 11 + itxtLen];
+  assert.equal(crcGot, Signature.crc32(crcIn), '插入块的 CRC 必须正确，否则图片查看器会判为损坏');
+  assert.deepEqual(Array.from(out.bytes.subarray(0, itxtAt)), Array.from(src.subarray(0, itxtAt)));
+  assert.deepEqual(Array.from(out.bytes.subarray(itxtAt + 12 + itxtLen)), Array.from(src.subarray(itxtAt)));
+  assert.match(Signature.readPngText(out.bytes), /论文材料数字签名/);
+  assert.equal(Signature.readPngText(src), '', '未注入时不带文本块');
+});
+
+test('数字签名：Office 文档属性写入签名，原有属性保留、正文部件不动', () => {
+  const core = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<cp:coreProperties xmlns:cp="c" xmlns:dc="d">'
+    + '<dc:title>毕业论文</dc:title><dc:subject/><dc:description/>'
+    + '<cp:keywords>原有关键字</cp:keywords><cp:revision>3</cp:revision>'
+    + '</cp:coreProperties>';
+  const rec = {
+    material: '毕业论文（设计）', track: 'word', trackLabel: 'Word', versionNo: 4,
+    contentSha256: 'ab'.repeat(32), signature: 'ef'.repeat(32), algo: 'HMAC-SHA256',
+    keyId: 'deadbeef', signedAt: '2026-12-30T05:00:00.000Z'
+  };
+  const out = Signature.setCoreXmlSignature(core, rec, '签名块 <含> 特殊 & 字符\n第二行');
+  assert.match(out, /<cp:keywords>原有关键字 &#124; PVM PVM-SIGNATURE\/1/, '原有属性保留并追加签名');
+  assert.match(out, /<dc:description>签名块 &lt;含&gt; 特殊 &amp; 字符/, '签名块写进备注且正确转义');
+  assert.match(out, /<dc:subject>PVM 数字签名 · 毕业论文（设计） · Word v4<\/dc:subject>/, '占位标签被填充');
+  assert.match(out, /<cp:revision>3<\/cp:revision>/, '无关属性不受影响');
+  const minimal = '<?xml version="1.0"?><cp:coreProperties xmlns:cp="c"></cp:coreProperties>';
+  const out2 = Signature.setCoreXmlSignature(minimal, rec, '块');
+  assert.match(out2, /<cp:keywords>PVM PVM-SIGNATURE\/1/);
+  assert.match(out2, /<dc:subject>PVM 数字签名 · 毕业论文（设计） · Word v4<\/dc:subject><\/cp:coreProperties>/, '缺失的属性标签插在结束标记之前');
+  assert.throws(() => Signature.setCoreXmlSignature('<x/>', rec, '块'), /文档属性结构异常/, '结构异常时报错，调用方据此回退');
+});
+
+test('数字签名：普通压缩包写「存档注释」，包内结构字节原样保留', async () => {
+  const eocd = new Uint8Array(22);
+  eocd.set([0x50, 0x4b, 0x05, 0x06], 0); // 空压缩包的目录结束记录
+  const out = await Signature.signAndInject(eocd, {
+    kind: 'material', material: '光盘图纸', code: 'M09', track: 'other', trackLabel: '其他格式',
+    versionNo: 1, fileName: '图纸.zip', size: eocd.byteLength
+  });
+  assert.equal(out.mode, 'zip');
+  assert.equal(out.record.injectMode, 'zip');
+  assert.equal(out.bytes.length, 22 + Signature.utf8Encode(Signature.oneLine(out.blockText)).length);
+  assert.deepEqual(Array.from(out.bytes.subarray(0, 20)), Array.from(eocd.subarray(0, 20)), '目录结构字节原样保留，只改注释字段');
+  assert.equal(out.bytes[20] | (out.bytes[21] << 8), Signature.utf8Encode(Signature.oneLine(out.blockText)).length, '注释长度字段与注释一致');
+  assert.match(Signature.readZipComment(out.bytes), /论文材料数字签名/);
+  assert.equal(Signature.readZipComment(eocd), '', '未注入时不带存档注释');
+});
+
+test('数字签名：元数据注入不可用（如 CDN 脚本加载不到）时安全回退，不影响下载', async () => {
+  const bytes = Signature.utf8Encode('%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF');
+  const out = await Signature.signAndInject(bytes, {
+    kind: 'material', material: '开题报告', code: 'M02', track: 'pdf', trackLabel: 'PDF',
+    versionNo: 1, fileName: '开题报告.pdf', size: bytes.byteLength
+  });
+  assert.equal(out.mode, 'sidecar');
+  assert.equal(out.bytes.length, bytes.length);
+  assert.equal(out.sidecar.name, '开题报告.pdf.签名.txt');
+  assert.match(out.sidecar.text, /论文材料数字签名/);
 });
 
 test('数字签名：记录按「条目 + 版本轨 + 版本号」定位，Word v1 与 PDF v1 各记一条', () => {
@@ -882,6 +1008,92 @@ test('数字签名：注入器拿到的是完整签名记录（防元数据写�
   const src = fs.readFileSync(path.join(jsDir, 'signature.js'), 'utf8');
   assert.match(src, /async function inject\(bytes, fileName, blockText, rec\)/, 'inject 必须接收签名记录');
   assert.match(src, /await inject\(bytes, record\.fileName, blockText, record\)/, '调用 inject 必须把记录透传下去');
-  assert.match(src, /injectPdf\(bytes, rec \|\| \{\}, blockText\)/, 'PDF 注入必须拿到记录，元数据不能再是 undefined');
-  assert.doesNotMatch(src, /injectPdf\(bytes, \{\}, blockText\)/, '不允许再把空对象传给 PDF 注入器');
+  assert.match(src, /injectPdfMetadata\(b, rec \|\| \{\}, blockText\)/, 'PDF 注入必须拿到记录，元数据不能再是 undefined');
+  assert.doesNotMatch(src, /injectPdfMetadata\(b, \{\}, blockText\)/, '不允许再把空对象传给 PDF 注入器');
+  assert.match(src, /pdfDictUpsert\(infoDict, 'Subject'/, 'PDF 签名写进文档信息字典的 Subject');
+  assert.match(src, /pdfDictUpsert\(infoDict, 'Keywords'/, 'PDF 签名同时写入关键字，便于查看器检索');
+  assert.doesNotMatch(src, /addPage|drawText|embedPng|renderBlockPng/, '不应再新增页面或在页面上绘制可见内容');
+  assert.doesNotMatch(src, /PDFDocument\.load|pdf-lib/, 'PDF 不再依赖外部库全量重写整份文件');
+});
+
+// 构造一个带 1 页正文 + 文档属性的最小 PDF（验证「增量追加」不动原文件本体）
+function makeMinimalPdf() {
+  const objs = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>',
+    '<< /Title (Original Title) /Author (Zhang San) /Subject (orig subject) /Keywords (orig kw)'
+      + ' /Producer (ReportLab PDF Library - www.reportlab.com) >>'
+  ];
+  let out = '%PDF-1.4\n';
+  const offsets = [];
+  objs.forEach((body, i) => {
+    offsets.push(out.length);
+    out += `${i + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xref = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  offsets.forEach(o => { out += String(o).padStart(10, '0') + ' 00000 n \n'; });
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R /Info 4 0 R`
+    + ` /ID [<0123456789abcdef0123456789abcdef><0123456789abcdef0123456789abcdef>] >>\n`
+    + `startxref\n${xref}\n%%EOF\n`;
+  return new Uint8Array(Buffer.from(out, 'latin1'));
+}
+
+test('数字签名：PDF 以增量追加写入文档信息字典，原文件字节零改动、页数与属性保留', async () => {
+  const src = makeMinimalPdf();
+  const rec = await Signature.sign(src, {
+    kind: 'material', material: '材料袋材料', code: 'M08', track: 'pdf', trackLabel: 'PDF',
+    versionNo: 1, fileName: '毕业论文.pdf', size: src.byteLength
+  });
+  const out = Signature.injectPdfMetadata(src, rec, Signature.signatureBlockText(rec));
+  assert.ok(out.byteLength > src.byteLength, '应当只追加内容');
+  for (let i = 0; i < src.byteLength; i++) assert.equal(out[i], src[i], `第 ${i} 字节应保持原样`);
+  const tail = Buffer.from(out.subarray(src.byteLength)).toString('latin1');
+  assert.match(tail, /trailer/, '追加段必须含 trailer');
+  assert.match(tail, /startxref/, '追加段必须含 startxref');
+  assert.match(tail, /\/Prev \d+/, '以 /Prev 指回原交叉引用（标准增量更新）');
+  assert.match(tail, /\/Info \d+ 0 R/, 'trailer 指向新的信息字典');
+  assert.doesNotMatch(tail, /\/Type \/Page/, '追加段不引入页面对象，页数必然不变');
+
+  const back = Signature.readPdfSignature(out);
+  assert.match(back, /论文材料数字签名/);
+  assert.ok(back.includes(rec.signature), '读回的签名值应与生成的一致');
+
+  const tr = Signature.pdfReadTrailer(out, Signature.pdfLastStartXref(out));
+  const num = Number((Signature.pdfDictValue(tr, 'Info').match(/[0-9]+/) || [''])[0]);
+  const dict = Signature.pdfObjectDict(out, num);
+  assert.equal(Signature.pdfDecodeString(Signature.pdfDictValue(dict, 'Title')), 'Original Title', '原标题保留');
+  assert.equal(Signature.pdfDecodeString(Signature.pdfDictValue(dict, 'Author')), 'Zhang San', '原作者保留');
+  const subj = Signature.pdfDecodeString(Signature.pdfDictValue(dict, 'Subject'));
+  assert.match(subj, /orig subject/, '原主题保留');
+  assert.match(subj, /论文材料数字签名/, '签名块追加在原主题之后');
+  const kw = Signature.pdfDecodeString(Signature.pdfDictValue(dict, 'Keywords'));
+  assert.ok(kw.includes('PVM'), '关键字里含 PVM 标记');
+  assert.ok(kw.includes(rec.contentSha256), '关键字里含内容指纹');
+});
+
+test('数字签名：PDF 带 BOM 的 UTF-16 属性值能被正确解码（中文属性往返不乱码）', () => {
+  const token = '<' + 'FEFF' + '539F670976844E3B98988BF4660E' + '>';
+  assert.equal(Signature.pdfDecodeString(token), '原有的主题说明');
+  assert.equal(Signature.pdfDecodeString('(' + '\\376\\377' + '\\137\\040\\116\\011' + ')'), '张三');
+  assert.equal(Signature.pdfTextString('原有的主题说明').slice(0, 5), '<FEFF', '中文写出为 UTF-16BE 十六进制串');
+  assert.equal(Signature.pdfTextString('plain ascii'), '(plain ascii)');
+  assert.equal(Signature.pdfTextString('a(b)c\\d'), '(a\\(b\\)c\\\\d)');
+});
+
+test('数字签名：PDF 已加密或结构损坏时降级为同名签名文件，原文件字节不改动', async () => {
+  const info = { kind: 'material', material: '材料袋材料', code: 'M08', track: 'pdf', trackLabel: 'PDF', versionNo: 1 };
+  const encSrc = new Uint8Array(Buffer.from(
+    Buffer.from(makeMinimalPdf()).toString('latin1').replace('/Info 4 0 R', '/Info 4 0 R /Encrypt 9 0 R'), 'latin1'));
+  const enc = await Signature.signAndInject(encSrc, Object.assign({}, info, { fileName: '加密论文.pdf', size: encSrc.byteLength }));
+  assert.equal(enc.mode, 'sidecar');
+  assert.equal(enc.sidecar.name, '加密论文.pdf.签名.txt');
+  assert.match(enc.modeLabel, /已加密/);
+  assert.deepEqual(Array.from(enc.bytes), Array.from(encSrc), '降级时原文件字节完全不变');
+
+  const brokenSrc = new Uint8Array(Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n', 'latin1'));
+  const broken = await Signature.signAndInject(brokenSrc, Object.assign({}, info, { fileName: '损坏论文.pdf', size: brokenSrc.byteLength }));
+  assert.equal(broken.mode, 'sidecar');
+  assert.deepEqual(Array.from(broken.bytes), Array.from(brokenSrc), '结构损坏时同样不改动原文件');
 });

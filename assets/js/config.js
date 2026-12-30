@@ -31,7 +31,7 @@
     supabaseKey: '',            // 新版 publishable key（sb_publishable_…）或旧版 anon key（eyJ…）
     storageBucket: 'thesis-backups',
     enableStorageBackup: true,
-    // 下载时自动向文件注入数字签名（PDF 签名页 / Word 签名段 / 压缩包内签名文件；二进制格式回退为同名签名文件）
+    // 下载时自动向文件写入不可见数字签名（PDF / Office 文档属性、压缩包注释、图片 XMP 与文本块；无法写元数据的二进制格式回退为同名签名文件）
     signatureOnDownload: true
   };
 
