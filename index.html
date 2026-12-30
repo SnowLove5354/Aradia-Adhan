@@ -15,6 +15,7 @@
   <script src="assets/js/hash.js" defer></script>
   <script src="assets/js/github.js" defer></script>
   <script src="assets/js/supabase.js" defer></script>
+  <script src="assets/js/signature.js" defer></script>
   <script src="assets/js/app.js" defer></script>
 </head>
 <body>
@@ -57,6 +58,9 @@
   <dialog id="dialog" class="dlg"></dialog>
 
   <div id="toast-box" class="toast-box"></div>
+
+  <!-- 上传冷却：可视化倒计时（冷却期内不再允许上传，避免频繁提交触发 GitHub 限流） -->
+  <div id="cooldown-bar" class="cooldown-bar hidden" role="status" aria-live="polite"></div>
 
   <div id="loading-mask" class="loading-mask hidden">
     <div class="loading-card"><span class="spinner"></span><span id="loading-text">处理中…</span></div>

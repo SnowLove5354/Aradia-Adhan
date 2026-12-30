@@ -46,6 +46,46 @@
       .join('');
   }
 
+  /** 字节数组 → 小写十六进制字符串。 */
+  function toHex(bytes) {
+    const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    let out = '';
+    for (let i = 0; i < arr.length; i++) out += arr[i].toString(16).padStart(2, '0');
+    return out;
+  }
+
+  /** 十六进制字符串 → 字节数组（长度奇数时忽略末尾半字节）。 */
+  function hexToBytes(hex) {
+    const clean = String(hex || '').replace(/[^0-9a-fA-F]/g, '');
+    const len = clean.length - (clean.length % 2);
+    const out = new Uint8Array(len / 2);
+    for (let i = 0; i < len; i += 2) out[i / 2] = parseInt(clean.slice(i, i + 2), 16);
+    return out;
+  }
+
+  /** SHA-256 十六进制摘要，用于给文件内容做指纹。 */
+  async function sha256Hex(data) {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const subtle = (global.crypto || globalThis.crypto).subtle;
+    const digest = await subtle.digest('SHA-256', bytes);
+    return toHex(new Uint8Array(digest));
+  }
+
+  /**
+   * HMAC-SHA256 十六进制签名。
+   * @param {Uint8Array|ArrayBuffer} keyBytes 原始密钥字节
+   * @param {Uint8Array|ArrayBuffer|string} data 待签名数据（字符串按 UTF-8 编码）
+   */
+  async function hmacSha256Hex(keyBytes, data) {
+    const subtle = (global.crypto || globalThis.crypto).subtle;
+    const key = keyBytes instanceof Uint8Array ? keyBytes : new Uint8Array(keyBytes);
+    const msg = typeof data === 'string' ? new TextEncoder().encode(data)
+      : (data instanceof Uint8Array ? data : new Uint8Array(data));
+    const cryptoKey = await subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const sig = await subtle.sign('HMAC', cryptoKey, msg);
+    return toHex(new Uint8Array(sig));
+  }
+
   /** 计算与 GitHub blob 对象一致的 SHA-1，用于和 API 返回的 blob.sha 交叉校验。 */
   async function gitBlobSha(data) {
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
@@ -114,14 +154,14 @@
 
   Object.assign(PVM, {
     bytesToBase64, base64ToBytes, readFileBytes,
-    sha1Hex, gitBlobSha, shortSha, bytesEqual,
+    toHex, hexToBytes, sha1Hex, sha256Hex, hmacSha256Hex, gitBlobSha, shortSha, bytesEqual,
     formatBytes, formatDate, todayStr, escapeHtml, triggerDownload
   });
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
-      bytesToBase64, base64ToBytes, sha1Hex, gitBlobSha, bytesEqual,
-      shortSha, formatBytes, formatDate, escapeHtml
+      bytesToBase64, base64ToBytes, sha1Hex, sha256Hex, hmacSha256Hex, toHex, hexToBytes,
+      gitBlobSha, bytesEqual, shortSha, formatBytes, formatDate, escapeHtml
     };
   }
 })(typeof window !== 'undefined' ? window : globalThis);

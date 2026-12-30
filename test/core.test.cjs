@@ -36,15 +36,17 @@ const context = vm.createContext(Object.assign(window, {
 }));
 
 const jsDir = path.join(__dirname, '..', 'assets', 'js');
-for (const f of ['config.js', 'hash.js', 'supabase.js', 'github.js']) {
+for (const f of ['config.js', 'hash.js', 'supabase.js', 'github.js', 'signature.js']) {
   vm.runInContext(fs.readFileSync(path.join(jsDir, f), 'utf8'), context, { filename: f });
 }
 const { PVM } = window;
 
 const {
   MATERIALS, currentPath, historyPath, metaPath, isGithubConfigured,
-  detectKeyFormat, isBrowserSafeKey, extraSlug, newExtraId, DEFAULT_CONFIG, groupVersionsByName
+  detectKeyFormat, isBrowserSafeKey, extraSlug, newExtraId, DEFAULT_CONFIG, groupVersionsByName,
+  UPLOAD_COOLDOWN_SECONDS, cooldownState
 } = PVM;
+const Signature = PVM.Signature;
 const {
   bytesToBase64, base64ToBytes, sha1Hex, gitBlobSha, shortSha, bytesEqual,
   formatBytes, formatDate, escapeHtml
@@ -724,4 +726,162 @@ test('Supabase 备份路径按版本轨分目录，避免 Word v1 与 PDF v1 备
   assert.equal(store.storagePath('final-thesis', 1, 'def5678', '毕业论文.pdf', 'pdf'), 'final-thesis/pdf/v1_def5678__毕业论文.pdf');
   assert.equal(store.storagePath('final-thesis', 2, 'abc9999', '开题报告.jpg', 'other'), 'final-thesis/other/v2_abc9999__开题报告.jpg');
   assert.equal(store.storagePath('final-thesis', 1, 'abc1234', 'x.bin'), 'final-thesis/other/v1_abc1234__x.bin', '缺 track 时兜底 other');
+});
+
+// ==================== 上传冷却：可视化倒计时 ====================
+
+test('上传冷却：默认 30 秒，剩余秒数与环形进度随冷却推进递减', () => {
+  assert.equal(UPLOAD_COOLDOWN_SECONDS, 30);
+  const t0 = 1_000_000;
+  let st = cooldownState(t0 + 30000, t0);
+  assert.equal(st.active, true);
+  assert.equal(st.remainingSec, 30);
+  assert.equal(st.totalMs, 30000);
+  assert.equal(st.progress, 1);
+
+  st = cooldownState(t0 + 15500, t0);
+  assert.equal(st.remainingSec, 16, '15.5 秒向上取整显示为 16 秒');
+  assert.ok(Math.abs(st.progress - 15500 / 30000) < 1e-9);
+
+  st = cooldownState(t0, t0);
+  assert.equal(st.active, false);
+  assert.equal(st.remainingMs, 0);
+  assert.equal(st.remainingSec, 0);
+  assert.equal(st.progress, 0);
+
+  assert.equal(cooldownState(t0 - 5000, t0).active, false, '已过期的冷却不再激活');
+  assert.equal(cooldownState(0, t0).active, false, '从未冷却过时不激活');
+  assert.equal(cooldownState(t0 + 10000, t0, 10000).progress, 1, '支持自定义总时长');
+});
+
+test('上传冷却：缺少 / 非法入参时不抛错，按未冷却处理', () => {
+  assert.equal(cooldownState(undefined, Date.now()).active, false);
+  assert.equal(cooldownState(NaN, Date.now()).active, false);
+  assert.equal(cooldownState(Date.now() + 5000, undefined).active, true, 'nowMs 缺失按 0 处理，仍是未到期');
+});
+
+// ==================== 下载数字签名 ====================
+
+test('数字签名：字段串固定字段与顺序，任何一方都能复算出同一段文字', () => {
+  const fields = {
+    kind: 'material', material: '开题报告', code: 'M02', track: 'word', versionNo: 2,
+    fileName: '开题报告.docx', size: 1234, contentSha256: 'ab'.repeat(32),
+    algo: 'HMAC-SHA256', keyId: 'deadbeef', signedAt: '2026-12-30T02:00:00.000Z'
+  };
+  const a = Signature.canonicalManifest(fields);
+  // 打乱传入顺序，结果必须一致
+  const shuffled = {};
+  Object.keys(fields).reverse().forEach(k => { shuffled[k] = fields[k]; });
+  assert.equal(Signature.canonicalManifest(shuffled), a);
+  assert.match(a, /"tag":"PVM-SIGNATURE\/1"/);
+  assert.match(a, /"version":2/);
+  assert.match(a, /"size":1234/);
+  assert.match(a, /"sha256":"abab/);
+  assert.equal(Signature.SIGN_TAG, 'PVM-SIGNATURE/1');
+});
+
+test('数字签名：签名块写明材料、版本轨、原始文件哈希与复核方法', () => {
+  const text = Signature.signatureBlockText({
+    kind: 'material', material: '毕业论文（设计）', code: 'M08', track: 'pdf', trackLabel: 'PDF',
+    versionNo: 3, fileName: '毕业论文.pdf', size: 2048, contentSha256: 'cd'.repeat(32),
+    algo: 'HMAC-SHA256', keyId: '1234abcd', signedAt: '2026-12-30T03:00:00.000Z',
+    signature: 'ef'.repeat(32)
+  });
+  assert.match(text, /论文材料数字签名/);
+  assert.match(text, /材料：毕业论文（设计）/);
+  assert.match(text, /版本轨：PDF · 版本 v3/);
+  assert.match(text, /原始文件 SHA-256：cdcdcd/);
+  assert.match(text, /签名值：efefef/);
+  assert.match(text, /复核方法/);
+  assert.match(text, /HMAC-SHA256/);
+});
+
+test('数字签名：签名覆盖内容指纹，可脱离平台复算复核，改一个字段即对不上', async () => {
+  const bytes = enc('毕业论文 第一版 正文内容');
+  const rec = await Signature.sign(bytes, {
+    kind: 'material', material: '毕业论文（设计）', code: 'M08', track: 'word',
+    trackLabel: 'Word', versionNo: 1, fileName: '毕业论文.docx', size: bytes.byteLength
+  });
+  assert.equal(rec.contentSha256.length, 64);
+  assert.equal(rec.algo, 'HMAC-SHA256');
+  assert.equal(rec.signature.length, 64);
+  assert.equal(rec.keyId.length, 8);
+  // 内容指纹与独立复算一致
+  assert.equal(await PVM.sha256Hex(bytes), rec.contentSha256);
+  // 用同一密钥对字段串复算 HMAC，必须与签名值一致
+  const key = Signature.getSigningKey();
+  const redo = await PVM.hmacSha256Hex(PVM.hexToBytes(key.secret), rec.manifest);
+  assert.equal(redo, rec.signature);
+  // 篡改任一字段后签名不再成立
+  const tampered = rec.manifest.replace('"version":1', '"version":2');
+  assert.notEqual(await PVM.hmacSha256Hex(PVM.hexToBytes(key.secret), tampered), rec.signature);
+});
+
+test('数字签名：图片等二进制无法就地注入，回退同名签名文件且原文件字节不变', async () => {
+  const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]); // 伪 JPEG 头
+  const out = await Signature.signAndInject(bytes, {
+    kind: 'material', material: '外文翻译', code: 'M03', track: 'other', trackLabel: '其他格式',
+    versionNo: 1, fileName: 'translation.jpg', size: bytes.byteLength
+  });
+  assert.equal(out.mode, 'sidecar');
+  assert.equal(out.record.injectMode, 'sidecar');
+  assert.equal(out.sidecar.name, 'translation.jpg.签名.txt');
+  assert.match(out.sidecar.text, /论文材料数字签名/);
+  assert.equal(out.bytes, bytes, 'sidecar 模式下原文件字节必须原样保留');
+  assert.match(out.modeLabel, /同名签名文件/);
+});
+
+test('数字签名：按文件真实头部判定类型，不信任扩展名', () => {
+  assert.equal(Signature.sniff(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31])), 'pdf');
+  assert.equal(Signature.sniff(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0, 0])), 'zip');
+  assert.equal(Signature.sniff(new Uint8Array([0x50, 0x4b, 0x05, 0x06, 0, 0])), 'zip', '空压缩包也认');
+  assert.equal(Signature.sniff(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), 'binary');
+  assert.equal(Signature.sniff(new Uint8Array(0)), 'binary');
+  assert.equal(Signature.sidecarName('图纸.zip'), '图纸.zip.签名.txt');
+  assert.equal(Signature.ZIP_ENTRY, 'PVM-SIGNATURE.txt');
+});
+
+test('数字签名：记录按「条目 + 版本轨 + 版本号」定位，Word v1 与 PDF v1 各记一条', () => {
+  const k1 = Signature.sigRecordKey('material', 'final-thesis', 'word', 1);
+  const k2 = Signature.sigRecordKey('material', 'final-thesis', 'pdf', 1);
+  assert.notEqual(k1, k2);
+  assert.equal(Signature.getSignature(k1), null);
+  Signature.rememberSignature(k1, {
+    signedAt: '2026-12-30T01:00:00.000Z', signature: 'a'.repeat(64),
+    algo: 'HMAC-SHA256', keyId: 'beef0001', contentSha256: 'b'.repeat(64), injectMode: 'docx'
+  });
+  assert.equal(Signature.getSignature(k1).signature, 'a'.repeat(64));
+  assert.equal(Signature.getSignature(k1).injectMode, 'docx');
+  assert.equal(Signature.getSignature(k2), null, 'PDF 轨不应被 Word 轨的记录污染');
+  assert.equal(Signature.shortSignature('abcdef1234567890'), 'abcdef123456');
+});
+
+test('数字签名：本机密钥首次自动生成，重新生成后标识随之变化', () => {
+  const a = Signature.getSigningKey();
+  assert.equal(typeof a.secret, 'string');
+  assert.equal(a.secret.length, 64, '32 字节密钥的十六进制长度');
+  assert.equal(a.keyId.length, 8);
+  assert.equal(Signature.getSigningKey().keyId, a.keyId, '重复读取返回同一密钥');
+  const b = Signature.regenerateSigningKey();
+  assert.notEqual(b.secret, a.secret);
+  assert.equal(Signature.signingKeyId(), b.keyId);
+});
+
+test('数字签名：配置默认开启「下载注入签名」，并可用字符串关闭', () => {
+  assert.equal(DEFAULT_CONFIG.signatureOnDownload, true);
+  const ctx = vm.createContext({ console, TextEncoder, TextDecoder, URL, crypto, setTimeout, clearTimeout, Uint8Array, Buffer, localStorage: makeStorage(), document: { createElement: () => ({}) } });
+  ctx.window = ctx;
+  vm.runInContext(fs.readFileSync(path.join(jsDir, 'config.js'), 'utf8'), ctx, { filename: 'config.js' });
+  const pvm2 = ctx.PVM;
+  assert.equal(pvm2.normalizeRuntimeConfig({ PVM_SIGNATURE_ON_DOWNLOAD: 'false' }).signatureOnDownload, false);
+  assert.equal(pvm2.normalizeRuntimeConfig({ PVM_SIGNATURE_ON_DOWNLOAD: '1' }).signatureOnDownload, true);
+  assert.equal(pvm2.normalizeRuntimeConfig({ signatureOnDownload: false }).signatureOnDownload, false);
+});
+
+test('数字签名：注入器拿到的是完整签名记录（防元数据写成 undefined 的回归）', () => {
+  const src = fs.readFileSync(path.join(jsDir, 'signature.js'), 'utf8');
+  assert.match(src, /async function inject\(bytes, fileName, blockText, rec\)/, 'inject 必须接收签名记录');
+  assert.match(src, /await inject\(bytes, record\.fileName, blockText, record\)/, '调用 inject 必须把记录透传下去');
+  assert.match(src, /injectPdf\(bytes, rec \|\| \{\}, blockText\)/, 'PDF 注入必须拿到记录，元数据不能再是 undefined');
+  assert.doesNotMatch(src, /injectPdf\(bytes, \{\}, blockText\)/, '不允许再把空对象传给 PDF 注入器');
 });

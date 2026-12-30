@@ -4,6 +4,7 @@
  * - 表 pvm_materials：9 项材料的当前状态；
  * - 表 pvm_extras：其他材料（自定义条目）的当前状态；
  * - 表 pvm_versions：每个版本的元数据（kind 区分材料 / 其他材料）；
+ * - 表 pvm_signatures：下载签名留痕（只增不改，签名本身可脱离平台复核）；
  * - Storage 桶：文件本体的独立云端备份，用于和 GitHub 一侧做交叉校验；
  *
  * 密钥兼容说明：
@@ -24,7 +25,8 @@
     profile: 'pvm_profile',
     materials: 'pvm_materials',
     extras: 'pvm_extras',
-    versions: 'pvm_versions'
+    versions: 'pvm_versions',
+    signatures: 'pvm_signatures'
   };
 
   // 版本轨取值与 config.js 保持一致；此处保留独立兜底，避免脚本加载顺序影响。
@@ -187,6 +189,28 @@
     async deleteVersions(slug) {
       const { error } = await this.client().from(T.versions).delete().eq('slug', slug);
       if (error) throw this.fail('删除版本记录', error);
+    }
+
+    // ---------------- 数字签名留痕 ----------------
+    /**
+     * 追加一条下载签名记录（只增不改）。
+     * 签名本身可脱离平台复核，这里只是把「谁在什么时候给哪个版本签过名」留一份云端痕迹；
+     * 写入失败不应影响下载，调用方需自行 catch。
+     */
+    async addSignature(s) {
+      const payload = Object.assign({ kind: 'material', track: 'other', created_at: new Date().toISOString() }, s);
+      if (!payload.track) payload.track = 'other';
+      const { error } = await this.client().from(T.signatures).insert(payload);
+      if (error) throw this.fail('写入签名记录', error);
+    }
+
+    /** 读取签名记录（可按 slug 过滤），用于核对某版本是否已签名。 */
+    async listSignatures(slug) {
+      let q = this.client().from(T.signatures).select('*').order('signed_at', { ascending: false });
+      if (slug) q = q.eq('slug', slug);
+      const { data, error } = await q.limit(1000);
+      if (error) throw this.fail('读取签名记录', error);
+      return data || [];
     }
 
     // ---------------- Storage 文件备份 ----------------

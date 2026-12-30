@@ -76,7 +76,7 @@ const USAGE = `用法：node scripts/make-runtime-config.mjs [选项]
 支持的环境变量（在 GitHub 页面仓库的 Settings → Secrets and variables → Actions 中配置）：
 
   Variables（非敏感，公开部署只注入这些）：
-    ${['PVM_GITHUB_OWNER', 'PVM_GITHUB_REPO', 'PVM_GITHUB_BRANCH', 'PVM_MATERIALS_DIR', 'PVM_SUPABASE_URL', 'PVM_STORAGE_BUCKET', 'PVM_ENABLE_STORAGE_BACKUP'].join('\n    ')}
+    ${['PVM_GITHUB_OWNER', 'PVM_GITHUB_REPO', 'PVM_GITHUB_BRANCH', 'PVM_MATERIALS_DIR', 'PVM_SUPABASE_URL', 'PVM_STORAGE_BUCKET', 'PVM_ENABLE_STORAGE_BACKUP', 'PVM_SIGNATURE_ON_DOWNLOAD'].join('\n    ')}
 
   Secrets（敏感，默认不注入；公开仓库中注入会被任何访问者读取）：
     PVM_GITHUB_TOKEN

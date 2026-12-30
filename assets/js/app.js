@@ -24,7 +24,8 @@
     allVersionsOf, latestOf, nextVersionOf, findVersionOf,
     bytesToBase64, readFileBytes, sha1Hex, gitBlobSha, shortSha, bytesEqual,
     formatBytes, formatDate, todayStr, escapeHtml, triggerDownload,
-    GithubStore, SupaStore, SUPA_TABLES
+    UPLOAD_COOLDOWN_SECONDS, UPLOAD_COOLDOWN_KEY, cooldownState,
+    GithubStore, SupaStore, SUPA_TABLES, Signature
   } = window.PVM;
 
   const MAX_BLOB_BYTES = 100 * 1024 * 1024; // GitHub 单 blob 上限 100MB
@@ -148,6 +149,79 @@
     const contentBase64 = bytesToBase64(new TextEncoder().encode(JSON.stringify(state.meta, null, 2)));
     const res = await state.gh.commitFiles([{ path: metaPath(state.cfg), contentBase64 }], [], message);
     return res;
+  }
+
+  // ------------------------------------------------------------- 上传冷却（可视化倒计时）
+  // 每次上传都进入 UPLOAD_COOLDOWN_SECONDS 秒冷却：冷却期内不允许再次上传，
+  // 既避免手滑连点造成重复 commit，也避免短时间大量提交触发 GitHub 限流。
+  // 截止时刻记在本机存储，刷新页面后继续倒数，不能靠刷新绕开。
+  let cooldownTimer = null;
+
+  function readCooldownUntil() {
+    try {
+      const n = Number(localStorage.getItem(UPLOAD_COOLDOWN_KEY));
+      return Number.isFinite(n) ? n : 0;
+    } catch (e) { return 0; }
+  }
+
+  function writeCooldownUntil(ms) {
+    try {
+      if (ms > 0) localStorage.setItem(UPLOAD_COOLDOWN_KEY, String(ms));
+      else localStorage.removeItem(UPLOAD_COOLDOWN_KEY);
+    } catch (e) { /* 存储不可用时冷却仅在本会话生效 */ }
+  }
+
+  /** 当前冷却状态（含剩余秒数与环形进度比例）。 */
+  function currentCooldown() {
+    return cooldownState(readCooldownUntil(), Date.now(), UPLOAD_COOLDOWN_SECONDS * 1000);
+  }
+
+  /** 上传开始时调用：记录截止时刻并立即开始可视化倒数。 */
+  function startUploadCooldown() {
+    const until = Date.now() + UPLOAD_COOLDOWN_SECONDS * 1000;
+    writeCooldownUntil(until);
+    tickCooldown();
+    return until;
+  }
+
+  /** 渲染冷却浮层（环形进度 + 剩余秒数），并同步上传窗口内的提示行。 */
+  function renderCooldownBar() {
+    const st = currentCooldown();
+    const box = $('#cooldown-bar');
+    if (box) {
+      if (!st.active) {
+        box.classList.add('hidden');
+        box.innerHTML = '';
+      } else {
+        const r = 18;
+        const c = 2 * Math.PI * r;
+        const off = c * (1 - st.progress);
+        box.classList.remove('hidden');
+        box.innerHTML = `<svg class="cd-ring" viewBox="0 0 44 44" aria-hidden="true">`
+          + `<circle class="cd-track" cx="22" cy="22" r="${r}"></circle>`
+          + `<circle class="cd-prog" cx="22" cy="22" r="${r}" style="stroke-dasharray:${c.toFixed(1)};stroke-dashoffset:${off.toFixed(1)}"></circle>`
+          + `</svg>`
+          + `<div class="cd-text"><b>上传冷却 ${st.remainingSec}s</b>`
+          + `<span>冷却期内不能再次上传，避免重复提交与 GitHub 限流</span></div>`;
+      }
+    }
+    const hint = $('#up-cooldown');
+    if (hint) {
+      hint.textContent = st.active
+        ? `冷却中：${st.remainingSec} 秒后可再次上传。`
+        : '冷却已结束，可以继续上传。';
+    }
+  }
+
+  /** 驱动倒数：有冷却则每 250ms 刷新一次，结束后自动停表。 */
+  function tickCooldown() {
+    renderCooldownBar();
+    if (currentCooldown().active) {
+      if (!cooldownTimer) cooldownTimer = setInterval(tickCooldown, 250);
+    } else if (cooldownTimer) {
+      clearInterval(cooldownTimer);
+      cooldownTimer = null;
+    }
   }
 
   // ------------------------------------------------------------- 初始化 / 刷新
@@ -364,6 +438,13 @@
         <label class="field"><span>Supabase Publishable key（选填，用于云端校验与文件备份）</span>
           <input type="password" id="cn-supa-key" autocomplete="off" spellcheck="false"
             placeholder="${local.supabaseKey ? '已保存，留空则保持不变' : 'sb_publishable_… 或旧版 eyJ…'}"></label>
+        <div class="sign-key-box">
+          <div class="sign-key-row">
+            <span>数字签名密钥（本机生成，仅保存在此浏览器）</span>
+            <code id="cn-sign-id" title="签名密钥标识，用于区分不同签名来源">${Signature.signingKeyId() || '—'}</code>
+            <button type="button" class="btn btn-mini" id="cn-sign-regen">重新生成密钥</button>
+          </div>
+        </div>
         <p class="dlg-hint" id="cn-status">${connectStatusText(injected)}</p>
         <div class="probe-actions">
           <button type="button" class="btn btn-mini" id="cn-test-gh">检测 GitHub 连接</button>
@@ -381,6 +462,12 @@
     $('#cn-test-gh').onclick = () => { probeGithubConnection(); };
     $('#cn-test-sp').onclick = () => { probeSupaConnection(); };
     $('#cn-cancel').onclick = () => dlg.close();
+    $('#cn-sign-regen').onclick = () => {
+      const k = Signature.regenerateSigningKey();
+      const cell = $('#cn-sign-id');
+      if (cell) cell.textContent = k.keyId;
+      toast(`已重新生成签名密钥：${k.keyId}（此前签名的文件需用旧密钥复核）`, 'ok');
+    };
     $('#cn-clear').onclick = async () => {
       dlg.close();
       const ok = await confirmDialog('清除本机凭据', '将删除本浏览器保存的全部连接信息（令牌、密钥与仓库位置），不会影响仓库中的数据。确定继续？', '清除');
@@ -471,6 +558,12 @@
   // ------------------------------------------------------------- 上传新版本
   function openUploadDialog(kind, key, presetTrack) {
     if (!state.gh) { toast('尚未连接数据仓库：请点右上角「连接」填写 GitHub 令牌（只保存在本机）', 'error'); return; }
+    const cd = currentCooldown();
+    if (cd.active) {
+      toast(`上传冷却中：还有 ${cd.remainingSec} 秒才能再次上传`, 'info');
+      tickCooldown();
+      return;
+    }
     const entry = entryOf(kind, key);
     if (!entry) return;
     const rec = entry.rec;
@@ -495,6 +588,7 @@
           <textarea id="up-note" rows="2" placeholder="例如：按指导教师意见补充了文献综述"></textarea>
         </label>
         <p class="dlg-hint" id="up-status">文件将同时提交到 GitHub（当前版本 + 历史版本 + 元数据，一次 commit）。</p>
+        <p class="dlg-hint dlg-cooldown" id="up-cooldown"></p>
         <div class="dlg-actions">
           <button type="button" class="btn" id="up-cancel">取消</button>
           <button type="submit" class="btn btn-primary" id="up-ok">提交新版本</button>
@@ -543,6 +637,8 @@
     const note = $('#up-note').value.trim();
     const btn = $('#up-ok');
     btn.disabled = true;
+    // 上传一开始就进入 30 秒冷却（可视化倒数），冷却期内不允许再发起上传。
+    startUploadCooldown();
     // 窗口可能在流程中已被自动关闭，窗口内的写入一律先做存在性检查，避免二次操作抛错。
     const setStatus = t => { const s = $('#up-status'); if (s) s.textContent = t; };
     const closeDialog = () => { const d = $('#dialog'); if (d && d.open) d.close(); };
@@ -681,8 +777,43 @@
           bytes = await state.supa.storageDownload(rec.storagePath);
         } else throw ge;
       }
-      triggerDownload(bytes, rec.fileName);
-      toast(`已下载 ${rec.fileName}`, 'ok');
+      // —— 下载即注入数字签名：签名覆盖「原始文件 SHA-256 + 材料 / 版本轨 / 版本 / 时间」——
+      let sigResult = null;
+      if (state.cfg.signatureOnDownload !== false) {
+        try {
+          sigResult = await Signature.signAndInject(bytes, {
+            kind, material: entry.name, code: entry.code || '其他',
+            track: tk, trackLabel: trackLabel(tk), versionNo: no,
+            fileName: rec.fileName, size: bytes.byteLength
+          });
+        } catch (e) {
+          toast(`数字签名生成失败，已下载原文件：${e.message}`, 'error');
+        }
+      }
+      if (sigResult) {
+        triggerDownload(sigResult.bytes, rec.fileName);
+        // 无法就地注入的格式（图片、老式 .doc、压缩包等）附带同名签名文件一起下载
+        if (sigResult.sidecar) {
+          triggerDownload(new TextEncoder().encode(sigResult.sidecar.text), sigResult.sidecar.name);
+        }
+        Signature.rememberSignature(Signature.sigRecordKey(kind, key, tk, no), sigResult.record);
+        toast(`已下载 ${rec.fileName} 并注入数字签名（${sigResult.modeLabel}）：${Signature.shortSignature(sigResult.record.signature)}…`, 'ok');
+        // 让时间线与历史弹窗里的「签名」列立刻反映这次签名，不必手动刷新
+        try { renderAll(); } catch (e) { /* 仅界面标记，失败不影响已完成的下载 */ }
+        if (state.supa) {
+          // 签名留痕只作辅助记录，失败不影响本次下载
+          state.supa.addSignature({
+            kind: kind === 'extra' ? 'extra' : 'material', slug: entry.slug, track: tk,
+            version_no: no, file_name: rec.fileName, content_sha256: sigResult.record.contentSha256,
+            algo: sigResult.record.algo, key_id: sigResult.record.keyId, signer: '本机浏览器',
+            signature: sigResult.record.signature, inject_mode: sigResult.mode,
+            signed_at: sigResult.record.signedAt
+          }).catch(() => {});
+        }
+      } else {
+        triggerDownload(bytes, rec.fileName);
+        toast(`已下载 ${rec.fileName}`, 'ok');
+      }
     } catch (e) {
       toast(e.message, 'error');
     } finally {
@@ -721,6 +852,7 @@
             <code class="hist-sha" title="${escapeHtml(v.sha1 || '')}">${shortSha(v.sha1 || '')}</code>
             ${v.commitSha ? `<a class="hist-commit" href="https://github.com/${state.cfg.owner}/${state.cfg.repo}/commit/${v.commitSha}" target="_blank" rel="noopener" title="查看该次提交">commit ${shortSha(v.commitSha)}</a>` : ''}
             ${v.note ? `<span class="hist-note" title="${escapeHtml(v.note)}">${escapeHtml(v.note)}</span>` : ''}
+            <span class="hist-sig">${sigBadge(kind, key, t.track, v.versionNo)}</span>
             <button type="button" class="btn btn-mini hist-dl" data-track="${t.track}" data-v="${v.versionNo}">${isCurrent ? '下载' : '下载旧版'}</button>
           </div>`;
         }).join('');
@@ -1272,6 +1404,17 @@
   }
 
   // ------------------------------------------------------------- 渲染：版本与校验
+  /**
+   * 某个版本的签名标记：下载时注入的签名会记在本机，这里只显示「是否已签名 + 签名日期」，
+   * 悬停可看签名值 / 算法 / 密钥标识（完整签名块在文件本体或同名签名文件里）。
+   */
+  function sigBadge(kind, key, track, versionNo) {
+    const s = Signature.getSignature(Signature.sigRecordKey(kind, key, track, versionNo));
+    if (!s) return '<span class="sig-none">未签名</span>';
+    const tip = `签名值 ${s.signature}｜算法 ${s.algo}｜密钥 ${s.keyId}｜${s.signedAt || ''}`;
+    return `<span class="sig-badge" title="${escapeHtml(tip)}">已签名 ${escapeHtml(String(s.signedAt || '').slice(0, 10))}</span>`;
+  }
+
   function renderVersions(view) {
     const all = [];
     allEntries().forEach(e => {
@@ -1281,7 +1424,7 @@
 
     view.innerHTML = `
       <div class="page-head"><h2>版本与校验</h2>
-        <p>所有版本只增不改，历史文件随每次 commit 永久保存在仓库 history 目录；Word 与 PDF 各自独立编号，可与 Supabase 元数据 / 备份做交叉校验。</p></div>
+        <p>所有版本只增不改，历史文件随每次 commit 永久保存在仓库 history 目录；Word 与 PDF 各自独立编号，可与 Supabase 元数据 / 备份做交叉校验。下载任一版本时会自动为文件注入数字签名（HMAC-SHA256，签名覆盖原始文件 SHA-256），签名留痕记录在 Supabase。</p></div>
       <div class="verify-toolbar">
         <button class="btn" id="btn-verify-quick">元数据校验</button>
         <button class="btn" id="btn-verify-deep">深度校验（下载比对三方文件）</button>
@@ -1293,7 +1436,7 @@
       <section class="panel" style="margin-top:18px">
         <h3>全部版本时间线（${all.length}）</h3>
         ${all.length ? `<div class="table-wrap"><table class="vtable"><thead><tr>
-          <th>版本轨</th><th>版本</th><th>材料</th><th>文件名</th><th>大小</th><th>SHA-1</th><th>commit</th><th>时间</th><th>备注</th><th></th></tr></thead>
+          <th>版本轨</th><th>版本</th><th>材料</th><th>文件名</th><th>大小</th><th>SHA-1</th><th>commit</th><th>时间</th><th>签名</th><th>备注</th><th></th></tr></thead>
           <tbody>` + all.map(r => `<tr>
             <td><span class="track-badge track-${r.track}">${escapeHtml(trackLabel(r.track))}</span></td>
             <td><span class="ver-pill">v${r.versionNo}</span></td>
@@ -1303,6 +1446,7 @@
             <td><code title="${r.sha1}">${shortSha(r.sha1)}</code></td>
             <td>${r.commitSha ? `<a href="https://github.com/${state.cfg.owner}/${state.cfg.repo}/commit/${r.commitSha}" target="_blank" rel="noopener">${shortSha(r.commitSha)}</a>` : '—'}</td>
             <td class="cell-nowrap">${formatDate(r.uploadedAt)}</td>
+            <td class="cell-sig">${sigBadge(r.entry.kind, r.entry.key, r.track, r.versionNo)}</td>
             <td class="cell-note">${escapeHtml(r.note || '')}</td>
             <td class="cell-acts"><button class="btn btn-mini" data-dl-kind="${r.entry.kind}" data-dl-key="${escapeHtml(r.entry.key)}" data-dl-track="${r.track}" data-v="${r.versionNo}">下载</button>
               <button class="btn btn-mini" data-hist-kind="${r.entry.kind}" data-hist-key="${escapeHtml(r.entry.key)}" data-hist-file="${escapeHtml(r.fileName)}">同名历史</button></td>
@@ -1393,6 +1537,7 @@
     await initStores();
     bindTopbar();
     renderAll();
+    tickCooldown(); // 刷新页面后若冷却尚未结束，继续可视化倒数
     refresh();
   }
 

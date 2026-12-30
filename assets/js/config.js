@@ -30,7 +30,9 @@
     supabaseUrl: '',
     supabaseKey: '',            // 新版 publishable key（sb_publishable_…）或旧版 anon key（eyJ…）
     storageBucket: 'thesis-backups',
-    enableStorageBackup: true
+    enableStorageBackup: true,
+    // 下载时自动向文件注入数字签名（PDF 签名页 / Word 签名段 / 压缩包内签名文件；二进制格式回退为同名签名文件）
+    signatureOnDownload: true
   };
 
   const CONFIG_FIELDS = Object.keys(DEFAULT_CONFIG);
@@ -41,7 +43,7 @@
   /** 允许保存到本机浏览器、并可在「连接」面板中填写的字段。 */
   const LOCAL_FIELDS = ['githubToken', 'owner', 'repo', 'branch', 'supabaseUrl', 'supabaseKey'];
   /** 布尔字段：允许用字符串（true/false/1/0）表达。 */
-  const BOOL_FIELDS = ['enableStorageBackup'];
+  const BOOL_FIELDS = ['enableStorageBackup', 'signatureOnDownload'];
 
   /**
    * GitHub Actions 的 secrets / variables 名称 → 配置字段映射。
@@ -56,7 +58,8 @@
     PVM_SUPABASE_URL: 'supabaseUrl',
     PVM_SUPABASE_KEY: 'supabaseKey',
     PVM_STORAGE_BUCKET: 'storageBucket',
-    PVM_ENABLE_STORAGE_BACKUP: 'enableStorageBackup'
+    PVM_ENABLE_STORAGE_BACKUP: 'enableStorageBackup',
+    PVM_SIGNATURE_ON_DOWNLOAD: 'signatureOnDownload'
   };
 
   /**
@@ -524,8 +527,38 @@
     supabaseUrl: 'Supabase 项目 URL',
     supabaseKey: 'Supabase 密钥',
     storageBucket: 'Storage 桶名',
-    enableStorageBackup: '文件备份开关'
+    enableStorageBackup: '文件备份开关',
+    signatureOnDownload: '下载注入数字签名'
   };
+
+  // ------------------------------------------------------------- 上传冷却（可视化倒计时）
+  /** 每次上传触发的冷却秒数：冷却期内不允许再次上传，避免频繁提交触发 GitHub 限流。 */
+  const UPLOAD_COOLDOWN_SECONDS = 30;
+  /** 冷却截止时刻的本机存储键（刷新页面后仍继续倒数，防止绕开冷却）。 */
+  const UPLOAD_COOLDOWN_KEY = 'pvm.upload-cooldown.v1';
+
+  /**
+   * 计算冷却状态（纯函数，便于离线单元测试与界面渲染）。
+   * @param {number} untilMs 冷却截止时刻（epoch 毫秒）
+   * @param {number} nowMs   当前时刻（epoch 毫秒）
+   * @param {number} [totalMs] 本次冷却总时长，默认 UPLOAD_COOLDOWN_SECONDS
+   * @returns {{active:boolean, remainingMs:number, remainingSec:number, totalMs:number, progress:number}}
+   *          progress 为「剩余比例」（1=刚开始冷却，0=冷却结束），用于画环形进度。
+   */
+  function cooldownState(untilMs, nowMs, totalMs) {
+    const total = Number(totalMs) > 0 ? Number(totalMs) : UPLOAD_COOLDOWN_SECONDS * 1000;
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : 0;
+    const until = Number.isFinite(Number(untilMs)) ? Number(untilMs) : 0;
+    const remainingMs = Math.max(0, until - now);
+    const active = remainingMs > 0;
+    return {
+      active,
+      remainingMs,
+      remainingSec: Math.max(0, Math.ceil(remainingMs / 1000)),
+      totalMs: total,
+      progress: active ? Math.min(1, Math.max(0, remainingMs / total)) : 0
+    };
+  }
 
   Object.assign(PVM, {
     RUNTIME_GLOBAL,
@@ -539,6 +572,9 @@
     BOOL_FIELDS,
     ENV_FIELD_MAP,
     FIELD_LABELS,
+    UPLOAD_COOLDOWN_SECONDS,
+    UPLOAD_COOLDOWN_KEY,
+    cooldownState,
     MATERIALS,
     MATERIAL_BY_SLUG,
     MATERIAL_BY_CODE,
@@ -593,6 +629,7 @@
       FORMAT_TRACKS, TRACK_LABELS, TRACK_HINTS,
       formatOf, normalizeTrack, trackLabel, trackOfVersion, tagVersion,
       emptyTracks, normalizeTracks, nonEmptyTracks, allVersionsOf, latestOf, nextVersionOf, findVersionOf,
+      UPLOAD_COOLDOWN_SECONDS, UPLOAD_COOLDOWN_KEY, cooldownState,
       isGithubConfigured, isSupaConfigured, detectKeyFormat, isBrowserSafeKey, base64UrlDecode,
       normalizeRuntimeConfig, getConfig, configSource,
       getRuntimeConfig, hasRuntimeConfig, runtimeConfigFields, isPublicBuild,

@@ -9,6 +9,7 @@
 --   pvm_versions  每个历史版本的元数据（SHA-1、GitHub blob SHA、commit、备注）
 --                 版本号按「版本轨」独立计数：track 为 word / pdf / other，
 --                 同一材料的 Word v1 与 PDF v1 可并存，唯一键为 (slug, track, version_no)
+--   pvm_signatures 下载签名留痕：记录谁在何时给哪个版本注入过数字签名（只增不改）
 --   Storage 桶    thesis-backups（私有），存放材料与自定义材料文件本体的云端备份
 --
 -- 密钥兼容：
@@ -197,6 +198,10 @@ begin
   if seq_name is not null then
     execute format('grant usage, select on sequence %s to anon, authenticated', seq_name);
   end if;
+  select pg_get_serial_sequence('public.pvm_signatures', 'id') into seq_name;
+  if seq_name is not null then
+    execute format('grant usage, select on sequence %s to anon, authenticated', seq_name);
+  end if;
 end $$;
 
 -- ---------- 5. 私有存储桶 + 对象读写策略（仅限该桶） ----------
@@ -231,6 +236,8 @@ create policy "pvm_storage_delete" on storage.objects for delete to anon, authen
 -- create policy "pvm_extras_select" on public.pvm_extras for select to authenticated using (true);
 -- drop policy if exists "pvm_versions_select" on public.pvm_versions;
 -- create policy "pvm_versions_select" on public.pvm_versions for select to authenticated using (true);
+-- drop policy if exists "pvm_signatures_select" on public.pvm_signatures;
+-- create policy "pvm_signatures_select" on public.pvm_signatures for select to authenticated using (true);
 -- drop policy if exists "pvm_storage_select" on storage.objects;
 -- create policy "pvm_storage_select" on storage.objects for select to authenticated using (bucket_id = 'thesis-backups');
 -- -- 写入策略同理：把 to anon, authenticated 改为 to authenticated 即可。
