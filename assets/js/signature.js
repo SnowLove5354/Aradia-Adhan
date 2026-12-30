@@ -40,6 +40,7 @@
 
   /** 注入方式 → 中文说明（界面提示用）。 */
   const MODE_LABELS = {
+    opc: 'Office 数字证书签名（文件属性「数字签名」标签页可见）',
     pdf: 'PDF 文档信息字典签名（不可见 · 原文件字节零改动）',
     ooxml: 'Office 文档属性签名（不可见）',
     zip: '压缩包注释签名（不可见）',
@@ -981,6 +982,56 @@
     return { bytes: appendZipComment(bytes, blockText), mode: 'zip' };
   }
 
+  /** 按 UTF-8 字节数截断字符串（不切断多字节字符）。 */
+  function truncateUtf8Bytes(s, maxBytes) {
+    const enc = new TextEncoder().encode(String(s || ''));
+    if (enc.byteLength <= maxBytes) return String(s || '');
+    let bytes = 0;
+    let out = '';
+    for (const ch of String(s)) {
+      const n = new TextEncoder().encode(ch).byteLength;
+      if (bytes + n > maxBytes) break;
+      bytes += n; out += ch;
+    }
+    return out;
+  }
+
+  /**
+   * 对可签名的 OOXML（docx/xlsx/pptx 及其宏版本）写入 OPC 真·X.509 数字签名。
+   * 成功返回 {bytes, mode:'opc'}；非 OOXML 或缺少依赖/失败时返回 null（交调用方回退）。
+   */
+  async function tryOpcSignature(bytes, fileName, rec) {
+    try {
+      if (!PVM.OPC || !PVM.OPC.isSignableOoxml || !PVM.X509 || !PVM.X509.ensureIdentity) return null;
+      if (!PVM.OPC.isSignableOoxml(fileName, bytes)) return null;
+
+      // 签名者显示名：优先材料名 + 平台后缀（出现在属性面板「签名者姓名」列），
+      // 其次去扩展名文件名；截断防止证书 CN 过长。
+      const base = String(fileName || '').replace(/\.[a-z0-9]+$/i, '');
+      const rawCn = (rec && (rec.material || rec.materialTitle || rec.title))
+        ? `${rec.material || rec.materialTitle || rec.title}（论文版本管理平台）`
+        : (base || '论文材料') + '（论文版本管理平台）';
+      // X.520 commonName 上限 64 字节，按 UTF-8 字节截断（中文 3 字节/字），保证 DER 合法
+      const cn = truncateUtf8Bytes(rawCn.replace(/[<>"/\\|*?:\n\r\t]/g, ' ').replace(/\s+/g, ' ').trim(), 60) || '论文材料数字签名';
+
+      const identity = await PVM.X509.ensureIdentity({ cn, o: '论文版本管理平台' });
+      const out = await PVM.OPC.signPackage(bytes, identity, { fileName, cn });
+      if (out && out.bytes && out.bytes.byteLength) {
+        // 记录签名方式与时间，便于 UI 徽标展示
+        if (rec) {
+          rec.opcSigned = true;
+          rec.opcSignedAt = out.signedAt || new Date().toISOString();
+          rec.opcSigner = cn;
+        }
+        return { bytes: out.bytes, mode: 'opc' };
+      }
+      return null;
+    } catch (e) {
+      // OPC 签名失败不致命，回退到文档属性注入
+      return null;
+    }
+  }
+
   /**
    * 把签名写进文件的不可见元数据。
    * @returns {{bytes:Uint8Array, mode:string, reason?:string}}
@@ -996,6 +1047,10 @@
         const out = injectPdfMetadata(b, rec || {}, blockText);
         if (out && out.byteLength) return { bytes: out, mode: 'pdf' };
       } else if (kind === 'zip') {
+        // 优先走 OPC 真·X.509 数字签名（出现在文件属性「数字签名」标签页）
+        const opcOut = await tryOpcSignature(b, fileName, rec);
+        if (opcOut) return opcOut;
+        // 回退：写 docProps/core.xml 文档属性或压缩包注释
         return await injectZipPackage(b, rec || {}, blockText);
       } else if (kind === 'jpeg') {
         return { bytes: injectJpegXmp(b, rec || {}, blockText), mode: 'jpeg' };
@@ -1036,7 +1091,7 @@
       injectPngText, readPngText, xmpPacket, injectJpegXmp, readJpegXmp,
       pdfText, pdfBytes, pdfDictValue, pdfDictUpsert, pdfDictRemove, pdfDecodeString, pdfTextString,
       pdfScanValue, pdfLastStartXref, pdfReadTrailer, pdfObjectDict,
-      injectPdfMetadata, readPdfSignature, sign, inject, signAndInject, loadScript
+      injectPdfMetadata, readPdfSignature, sign, inject, signAndInject, loadScript, tryOpcSignature
     }
   });
 

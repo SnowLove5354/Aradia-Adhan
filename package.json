@@ -9,6 +9,14 @@
     "test": "node --test test/core.test.cjs",
     "serve": "python3 -m http.server 8080"
   },
-  "keywords": ["thesis", "version-control", "github-pages", "supabase"],
-  "license": "MIT"
+  "keywords": [
+    "thesis",
+    "version-control",
+    "github-pages",
+    "supabase"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "jszip": "^3.10.2"
+  }
 }
